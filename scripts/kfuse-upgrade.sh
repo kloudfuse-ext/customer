@@ -1596,54 +1596,78 @@ dry_run_diff() {
 # while any pod is not Ready, so one such pod stalls the rollout for good.
 #
 # The watcher deletes old-revision pods that have been not Ready for
-# AW_STUCK_GRACE seconds. With the default rollingUpdate.partition of 0 the
-# controller recreates them on the NEW revision, and the roll continues.
-# It never touches new-revision pods (a broken new release is not something
-# a delete fixes) nor pods already terminating; the controller only deletes
-# pods while all are Ready, so it never competes for the same pods. It ends
-# when every replica is updated and Ready, or fails when the updated count
-# has not grown for POD_TIMEOUT seconds.
+# AW_STUCK_GRACE seconds. The controller recreates any ordinal at or above
+# rollingUpdate.partition (0 by default) on the NEW revision, and the roll
+# continues. It never touches new-revision pods (a broken new release is not
+# something a delete fixes), pods already terminating, or ordinals below the
+# partition (those are meant to stay old, and would only come back old); the
+# controller only deletes pods while all are Ready, so it never competes for
+# the same pods. It ends when every ordinal at or above the partition is
+# updated and all replicas are Ready, or fails when the updated count has not
+# grown for POD_TIMEOUT seconds. A StatefulSet not on RollingUpdate (an
+# operator-set OnDelete) is not rolled by Kubernetes; it is reported, not
+# watched.
 AW_STUCK_GRACE=60
 AW_POLL=15
 
-# Prints the archive-writer StatefulSet name for this release, if any.
+# Prints the archive-writer StatefulSet name for this release; prints
+# nothing (and succeeds) only when the API confirms there is none. Returns
+# non-zero when the lookup keeps failing, so an API error is never mistaken
+# for "archive is disabled".
 archive_writer_sts() {
-  kubectl -n "$NAMESPACE" get sts -l "app.kubernetes.io/name=archive-writer,app.kubernetes.io/instance=$RELEASE" \
-    -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true
+  local i out
+  for i in 1 2 3; do
+    if out="$(kubectl -n "$NAMESPACE" get sts -l "app.kubernetes.io/name=archive-writer,app.kubernetes.io/instance=$RELEASE" \
+                -o json 2>"$WORKDIR/aw-sts.err")"; then
+      printf '%s' "$out" | jq -r '.items[0].metadata.name // empty'
+      return
+    fi
+    [ "$i" -lt 3 ] && sleep 5
+  done
+  return 1
 }
 
 # Runs in the background; writes "ok" or "fail: <reason>" to $1. Must not
-# call die (that would only end the subshell, with no result written).
-archive_writer_watch() { # <result-file>
-  local out="$1" sts st sel rev gen ogen replicas updated ready last=-1 deadline stuck p
-  sts="$(archive_writer_sts)"
-  if [ -z "$sts" ]; then echo "ok" > "$out"; return 0; fi
-  sel="$(kubectl -n "$NAMESPACE" get sts "$sts" -o json 2>/dev/null \
-    | jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")' 2>/dev/null || true)"
-  [ -n "$sel" ] || { echo "fail: cannot read the $sts selector" > "$out"; return 1; }
+# call die (that would only end the subshell, with no result written). A
+# failed API read skips that poll; POD_TIMEOUT still bounds the wait.
+archive_writer_watch() { # <result-file> <sts>
+  local out="$1" sts="$2" st gen ogen replicas updated ready rev strat part sel target
+  local last=-1 deadline stuck p
   deadline=$(( $(date +%s) + POD_TIMEOUT ))
   while :; do
     st="$(kubectl -n "$NAMESPACE" get sts "$sts" -o json 2>/dev/null \
       | jq -r '[.metadata.generation, (.status.observedGeneration // 0), (.spec.replicas // 0),
-                (.status.updatedReplicas // 0), (.status.readyReplicas // 0), (.status.updateRevision // "")] | @tsv' 2>/dev/null || true)"
+                (.status.updatedReplicas // 0), (.status.readyReplicas // 0),
+                (.status.updateRevision // "-"), (.spec.updateStrategy.type // "RollingUpdate"),
+                (.spec.updateStrategy.rollingUpdate.partition // 0),
+                (.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(","))] | @tsv' 2>/dev/null || true)"
     if [ -n "$st" ]; then
-      read -r gen ogen replicas updated ready rev <<EOF2
-$st
-EOF2
-      if [ "$ogen" -ge "$gen" ] && [ "$updated" -ge "$replicas" ] && [ "$ready" -ge "$replicas" ]; then
-        info "[archive-writer] rollout complete: $replicas/$replicas updated and Ready"
+      read -r gen ogen replicas updated ready rev strat part sel <<< "$st"
+      if [ "$strat" != "RollingUpdate" ]; then
+        echo "fail: $sts changed to updateStrategy '$strat' during the upgrade -- Kubernetes no longer rolls it; restart its stale pods by hand" > "$out"
+        return 1
+      fi
+      # Ordinals below the partition stay on the old revision by design.
+      target=$(( replicas - part )); [ "$target" -lt 0 ] && target=0
+      if [ "$ogen" -ge "$gen" ] && [ "$updated" -ge "$target" ] && [ "$ready" -ge "$replicas" ]; then
+        if [ "$part" -gt 0 ]; then
+          info "[archive-writer] rollout complete up to partition $part: $updated/$replicas updated, all Ready"
+        else
+          info "[archive-writer] rollout complete: $replicas/$replicas updated and Ready"
+        fi
         echo "ok" > "$out"; return 0
       fi
       if [ "$updated" -gt "$last" ]; then
-        [ "$last" -ge 0 ] && info "[archive-writer] $updated/$replicas updated, $ready Ready"
+        [ "$last" -ge 0 ] && info "[archive-writer] $updated/$target updated, $ready/$replicas Ready"
         last="$updated"; deadline=$(( $(date +%s) + POD_TIMEOUT ))
       fi
-      if [ -n "$rev" ]; then
+      if [ "$rev" != "-" ] && [ -n "$sel" ]; then
         stuck="$(kubectl -n "$NAMESPACE" get pods -l "$sel" -o json 2>/dev/null \
-          | jq -r --arg rev "$rev" --argjson grace "$AW_STUCK_GRACE" '
+          | jq -r --arg rev "$rev" --argjson grace "$AW_STUCK_GRACE" --argjson part "$part" '
               .items[]
               | select(.metadata.deletionTimestamp == null)
               | select(.metadata.labels["controller-revision-hash"] != $rev)
+              | select((.metadata.name | split("-") | last | tonumber? // -1) >= $part)
               | ((.status.conditions // []) | map(select(.type == "Ready")) | .[0]) as $r
               | select(($r.status // "False") != "True")
               | select((now - (($r.lastTransitionTime // .metadata.creationTimestamp) | fromdateiso8601)) >= $grace)
@@ -1658,21 +1682,32 @@ EOF2
       fi
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
-      echo "fail: $sts rollout made no progress for ${POD_TIMEOUT}s (${updated:-?}/${replicas:-?} updated, ${ready:-?} Ready) -- check pods on the new revision: kubectl -n $NAMESPACE get pods -l $sel -L controller-revision-hash" > "$out"
+      echo "fail: $sts rollout made no progress for ${POD_TIMEOUT}s (${updated:-?}/${target:-?} updated, ${ready:-?}/${replicas:-?} Ready) -- check pods on the new revision: kubectl -n $NAMESPACE get pods -l ${sel:-app.kubernetes.io/name=archive-writer} -L controller-revision-hash" > "$out"
       return 1
     fi
     sleep "$AW_POLL"
   done
 }
 
+AW_NOT_WATCHED=""         # reason archive-writer exists but is not watched
 start_archive_writer_watch() {
-  [ -n "$(archive_writer_sts)" ] || return 0
+  local sts strat
+  sts="$(archive_writer_sts)" \
+    || die "cannot look up the archive-writer StatefulSet: $(tail -1 "$WORKDIR/aw-sts.err" 2>/dev/null) -- the helm upgrade is applied; once the API is reachable, check archive-writer is fully rolled ('kubectl -n $NAMESPACE rollout status sts -l app.kubernetes.io/name=archive-writer') and re-run to finish the remaining phases"
+  if [ -z "$sts" ]; then info "no archive-writer StatefulSet in this release -- nothing to watch"; return 0; fi
+  strat="$(kubectl -n "$NAMESPACE" get sts "$sts" -o jsonpath='{.spec.updateStrategy.type}' 2>/dev/null || true)"
+  if [ -n "$strat" ] && [ "$strat" != "RollingUpdate" ]; then
+    AW_NOT_WATCHED="$sts is on updateStrategy '$strat', so Kubernetes does not roll it -- restart its stale pods by hand"
+    warn "$AW_NOT_WATCHED"
+    return 0
+  fi
   info "watching the archive-writer rollout in the background (deletes old pods stuck not Ready)"
-  archive_writer_watch "$WORKDIR/aw-watch.result" &
+  archive_writer_watch "$WORKDIR/aw-watch.result" "$sts" &
   AW_WATCH_PID=$!
 }
 
 finish_archive_writer_watch() {
+  [ -z "$AW_NOT_WATCHED" ] || warn "archive-writer was not watched: $AW_NOT_WATCHED"
   [ -n "$AW_WATCH_PID" ] || return 0
   log "Waiting for the archive-writer rollout"
   wait "$AW_WATCH_PID" || true
