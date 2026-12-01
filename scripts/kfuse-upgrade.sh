@@ -1631,7 +1631,7 @@ archive_writer_sts() {
 # call die (that would only end the subshell, with no result written). A
 # failed API read skips that poll; POD_TIMEOUT still bounds the wait.
 archive_writer_watch() { # <result-file> <sts>
-  local out="$1" sts="$2" st gen ogen replicas updated ready rev strat part sel target
+  local out="$1" sts="$2" st gen ogen replicas updated ready rev strat part start sel target held
   local last=-1 deadline stuck p
   deadline=$(( $(date +%s) + POD_TIMEOUT ))
   while :; do
@@ -1639,18 +1639,22 @@ archive_writer_watch() { # <result-file> <sts>
       | jq -r '[.metadata.generation, (.status.observedGeneration // 0), (.spec.replicas // 0),
                 (.status.updatedReplicas // 0), (.status.readyReplicas // 0),
                 (.status.updateRevision // "-"), (.spec.updateStrategy.type // "RollingUpdate"),
-                (.spec.updateStrategy.rollingUpdate.partition // 0),
+                (.spec.updateStrategy.rollingUpdate.partition // 0), (.spec.ordinals.start // 0),
                 (.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(","))] | @tsv' 2>/dev/null || true)"
     if [ -n "$st" ]; then
-      read -r gen ogen replicas updated ready rev strat part sel <<< "$st"
+      read -r gen ogen replicas updated ready rev strat part start sel <<< "$st"
       if [ "$strat" != "RollingUpdate" ]; then
         echo "fail: $sts changed to updateStrategy '$strat' during the upgrade -- Kubernetes no longer rolls it; restart its stale pods by hand" > "$out"
         return 1
       fi
       # Ordinals below the partition stay on the old revision by design.
-      target=$(( replicas - part )); [ "$target" -lt 0 ] && target=0
+      # The partition compares absolute ordinals, which run from
+      # .spec.ordinals.start (default 0), so the number held back is
+      # partition - start, clamped to 0..replicas.
+      held=$(( part - start )); [ "$held" -lt 0 ] && held=0; [ "$held" -gt "$replicas" ] && held="$replicas"
+      target=$(( replicas - held ))
       if [ "$ogen" -ge "$gen" ] && [ "$updated" -ge "$target" ] && [ "$ready" -ge "$replicas" ]; then
-        if [ "$part" -gt 0 ]; then
+        if [ "$held" -gt 0 ]; then
           info "[archive-writer] rollout complete up to partition $part: $updated/$replicas updated, all Ready"
         else
           info "[archive-writer] rollout complete: $replicas/$replicas updated and Ready"
