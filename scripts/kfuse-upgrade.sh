@@ -18,6 +18,14 @@
 # only AFTER setup-pinot completes (so consuming segments open on the new
 # schema).
 #
+# archive-writer is not orchestrated: it keeps RollingUpdate and Kubernetes
+# rolls it as soon as helm applies. A background watcher (see
+# archive_writer_watch) deletes old-revision archive-writer pods that are
+# stuck not Ready -- e.g. crash-looping because a new pod already migrated
+# the archive DB past what the old binary knows -- since they would otherwise
+# block the rolling update forever. The upgrade waits for that rollout
+# before its final verification.
+#
 # Usage:
 #   kfuse-upgrade.sh upgrade  <values.yaml> <version|local> [options]
 #   kfuse-upgrade.sh status   [options]
@@ -146,9 +154,11 @@ WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/kfuse-upgrade.XXXXXX")"
 LOCK_HELD=false
 ROLLUP_RESUME_POD=""      # controller pod, set while this run has the rollup table paused
 TRANSFORMER_RESTORE_REPLICAS=""  # set while this run has metrics-transformer scaled down
+AW_WATCH_PID=""           # background archive-writer rollout watcher, while running
 cleanup() {
   # Finish the resume even if the operator hits Ctrl-C again.
   trap '' INT TERM
+  if [ -n "$AW_WATCH_PID" ]; then kill "$AW_WATCH_PID" 2>/dev/null || true; fi
   rollup_resume || true
   transformer_restore || true
   if [ "$LOCK_HELD" = true ]; then
@@ -1576,6 +1586,102 @@ dry_run_diff() {
 }
 
 # ---------------------------------------------------------------------------
+# archive-writer rollout watcher
+# ---------------------------------------------------------------------------
+# archive-writer keeps RollingUpdate (OrderedReady): helm's apply starts the
+# roll, highest ordinal first. The first new pod migrates the archive DB, and
+# from then on any OLD pod that restarts crash-loops ("no migration found for
+# version N"). The StatefulSet controller never replaces a crash-looping pod
+# (CrashLoopBackOff is phase Running, not Failed) and refuses to continue
+# while any pod is not Ready, so one such pod stalls the rollout for good.
+#
+# The watcher deletes old-revision pods that have been not Ready for
+# AW_STUCK_GRACE seconds. With the default rollingUpdate.partition of 0 the
+# controller recreates them on the NEW revision, and the roll continues.
+# It never touches new-revision pods (a broken new release is not something
+# a delete fixes) nor pods already terminating; the controller only deletes
+# pods while all are Ready, so it never competes for the same pods. It ends
+# when every replica is updated and Ready, or fails when the updated count
+# has not grown for POD_TIMEOUT seconds.
+AW_STUCK_GRACE=60
+AW_POLL=15
+
+# Prints the archive-writer StatefulSet name for this release, if any.
+archive_writer_sts() {
+  kubectl -n "$NAMESPACE" get sts -l "app.kubernetes.io/name=archive-writer,app.kubernetes.io/instance=$RELEASE" \
+    -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true
+}
+
+# Runs in the background; writes "ok" or "fail: <reason>" to $1. Must not
+# call die (that would only end the subshell, with no result written).
+archive_writer_watch() { # <result-file>
+  local out="$1" sts st sel rev gen ogen replicas updated ready last=-1 deadline stuck p
+  sts="$(archive_writer_sts)"
+  if [ -z "$sts" ]; then echo "ok" > "$out"; return 0; fi
+  sel="$(kubectl -n "$NAMESPACE" get sts "$sts" -o json 2>/dev/null \
+    | jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")' 2>/dev/null || true)"
+  [ -n "$sel" ] || { echo "fail: cannot read the $sts selector" > "$out"; return 1; }
+  deadline=$(( $(date +%s) + POD_TIMEOUT ))
+  while :; do
+    st="$(kubectl -n "$NAMESPACE" get sts "$sts" -o json 2>/dev/null \
+      | jq -r '[.metadata.generation, (.status.observedGeneration // 0), (.spec.replicas // 0),
+                (.status.updatedReplicas // 0), (.status.readyReplicas // 0), (.status.updateRevision // "")] | @tsv' 2>/dev/null || true)"
+    if [ -n "$st" ]; then
+      read -r gen ogen replicas updated ready rev <<EOF2
+$st
+EOF2
+      if [ "$ogen" -ge "$gen" ] && [ "$updated" -ge "$replicas" ] && [ "$ready" -ge "$replicas" ]; then
+        info "[archive-writer] rollout complete: $replicas/$replicas updated and Ready"
+        echo "ok" > "$out"; return 0
+      fi
+      if [ "$updated" -gt "$last" ]; then
+        [ "$last" -ge 0 ] && info "[archive-writer] $updated/$replicas updated, $ready Ready"
+        last="$updated"; deadline=$(( $(date +%s) + POD_TIMEOUT ))
+      fi
+      if [ -n "$rev" ]; then
+        stuck="$(kubectl -n "$NAMESPACE" get pods -l "$sel" -o json 2>/dev/null \
+          | jq -r --arg rev "$rev" --argjson grace "$AW_STUCK_GRACE" '
+              .items[]
+              | select(.metadata.deletionTimestamp == null)
+              | select(.metadata.labels["controller-revision-hash"] != $rev)
+              | ((.status.conditions // []) | map(select(.type == "Ready")) | .[0]) as $r
+              | select(($r.status // "False") != "True")
+              | select((now - (($r.lastTransitionTime // .metadata.creationTimestamp) | fromdateiso8601)) >= $grace)
+              | .metadata.name' 2>/dev/null || true)"
+        for p in $stuck; do
+          if kubectl -n "$NAMESPACE" delete pod "$p" --wait=false >/dev/null 2>&1; then
+            info "[archive-writer] deleted $p: old revision, not Ready for ${AW_STUCK_GRACE}s+ (blocks the rolling update); it comes back on the new revision"
+          else
+            warn "[archive-writer] failed to delete stuck pod $p"
+          fi
+        done
+      fi
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "fail: $sts rollout made no progress for ${POD_TIMEOUT}s (${updated:-?}/${replicas:-?} updated, ${ready:-?} Ready) -- check pods on the new revision: kubectl -n $NAMESPACE get pods -l $sel -L controller-revision-hash" > "$out"
+      return 1
+    fi
+    sleep "$AW_POLL"
+  done
+}
+
+start_archive_writer_watch() {
+  [ -n "$(archive_writer_sts)" ] || return 0
+  info "watching the archive-writer rollout in the background (deletes old pods stuck not Ready)"
+  archive_writer_watch "$WORKDIR/aw-watch.result" &
+  AW_WATCH_PID=$!
+}
+
+finish_archive_writer_watch() {
+  [ -n "$AW_WATCH_PID" ] || return 0
+  log "Waiting for the archive-writer rollout"
+  wait "$AW_WATCH_PID" || true
+  AW_WATCH_PID=""
+  local r; r="$(cat "$WORKDIR/aw-watch.result" 2>/dev/null || echo "fail: watcher exited without a result")"
+  [ "$r" = "ok" ] || die "archive-writer: ${r#fail: }"
+}
+
+# ---------------------------------------------------------------------------
 # Subcommands
 # ---------------------------------------------------------------------------
 
@@ -1634,6 +1740,7 @@ cmd_upgrade() {
   helm upgrade --install --create-namespace "$RELEASE" $CHART_ARGS_STR -n "$NAMESPACE" \
     -f "$VALUES_FILE" $VALUES_ARGS -f "$ONDELETE_FILE" $SET_ARGS
   post_helm_transformer_check
+  [ "$IS_INSTALL" = false ] && start_archive_writer_watch
   discover_sts > "$WORKDIR/post-sts.list"
   assert_strategies "$WORKDIR/post-sts.list"
 
@@ -1664,6 +1771,8 @@ cmd_upgrade() {
   log "Phase 3b: data-plane restarts (pinot servers -> minion)"
   # shellcheck disable=SC2086
   run_restart_classes $POST_SETUP_CLASSES
+
+  finish_archive_writer_watch
 
   log "Phase 4: verify"
   cmd_status || die "verification failed -- see stale components above"
