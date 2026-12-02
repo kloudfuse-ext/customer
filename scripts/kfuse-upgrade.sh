@@ -1596,9 +1596,15 @@ dry_run_diff() {
 # while any pod is not Ready, so one such pod stalls the rollout for good.
 #
 # The watcher deletes old-revision pods that have been not Ready for
-# AW_STUCK_GRACE seconds. The controller recreates any ordinal at or above
-# rollingUpdate.partition (0 by default) on the NEW revision, and the roll
-# continues. It never touches new-revision pods (a broken new release is not
+# AW_STUCK_GRACE seconds; with an explicit rollingUpdate.partition the
+# controller recreates any ordinal at or above it on the NEW revision, and
+# the roll continues. The partition must be explicit: archive-writer's chart
+# sets only {type: RollingUpdate}, and with rollingUpdate unset the
+# controller recreates a deleted pod whose ordinal is below
+# status.currentReplicas on the CURRENT (old) revision -- it would crash-loop
+# again. So before its first delete the watcher sets partition: 0 (the
+# behaviour an unset partition means for rolling, made explicit; helm leaves
+# it in place, since the chart never sets the field). It never touches new-revision pods (a broken new release is not
 # something a delete fixes), pods already terminating, or ordinals below the
 # partition (those are meant to stay old, and would only come back old); the
 # controller only deletes pods while all are Ready, so it never competes for
@@ -1632,7 +1638,7 @@ archive_writer_sts() {
 # failed API read skips that poll; POD_TIMEOUT still bounds the wait.
 archive_writer_watch() { # <result-file> <sts>
   local out="$1" sts="$2" st gen ogen replicas updated ready rev strat part start sel target held
-  local last=-1 deadline stuck p
+  local ru last=-1 deadline stuck p
   deadline=$(( $(date +%s) + POD_TIMEOUT ))
   while :; do
     st="$(kubectl -n "$NAMESPACE" get sts "$sts" -o json 2>/dev/null \
@@ -1640,9 +1646,10 @@ archive_writer_watch() { # <result-file> <sts>
                 (.status.updatedReplicas // 0), (.status.readyReplicas // 0),
                 (.status.updateRevision // "-"), (.spec.updateStrategy.type // "RollingUpdate"),
                 (.spec.updateStrategy.rollingUpdate.partition // 0), (.spec.ordinals.start // 0),
+                (if .spec.updateStrategy.rollingUpdate == null then "unset" else "set" end),
                 (.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(","))] | @tsv' 2>/dev/null || true)"
     if [ -n "$st" ]; then
-      read -r gen ogen replicas updated ready rev strat part start sel <<< "$st"
+      read -r gen ogen replicas updated ready rev strat part start ru sel <<< "$st"
       if [ "$strat" != "RollingUpdate" ]; then
         echo "fail: $sts changed to updateStrategy '$strat' during the upgrade -- Kubernetes no longer rolls it; restart its stale pods by hand" > "$out"
         return 1
@@ -1676,6 +1683,15 @@ archive_writer_watch() { # <result-file> <sts>
               | select(($r.status // "False") != "True")
               | select((now - (($r.lastTransitionTime // .metadata.creationTimestamp) | fromdateiso8601)) >= $grace)
               | .metadata.name' 2>/dev/null || true)"
+        if [ -n "$stuck" ] && [ "$ru" = "unset" ]; then
+          if kubectl -n "$NAMESPACE" patch sts "$sts" --type merge \
+               -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":0}}}}' >/dev/null 2>&1; then
+            info "[archive-writer] set rollingUpdate.partition: 0 on $sts so deleted pods come back on the new revision"
+          else
+            warn "[archive-writer] cannot set rollingUpdate.partition on $sts -- not deleting stuck pods (they would come back old); retrying next poll"
+            stuck=""
+          fi
+        fi
         for p in $stuck; do
           if kubectl -n "$NAMESPACE" delete pod "$p" --wait=false >/dev/null 2>&1; then
             info "[archive-writer] deleted $p: old revision, not Ready for ${AW_STUCK_GRACE}s+ (blocks the rolling update); it comes back on the new revision"
