@@ -1049,8 +1049,21 @@ ROLLUP_PAUSE_COMMENT="flush-legacy-rollup-topic"
 TRANSFORMER_STS="metrics-transformer"
 TRANSFORMER_REPLICAS_ANNOTATION="kfuse-upgrade/transformer-replicas"
 
-pinot_api() { # <controller-pod> <GET|POST> <path>
-  kubectl -n "$NAMESPACE" exec --request-timeout=60s "$1" -- curl -sf --max-time 30 -X "$2" "http://localhost:9000$3"
+# pauseConsumption force-commits every consuming segment before it answers;
+# with hundreds of consuming segments that takes minutes, not seconds.
+ROLLUP_PAUSE_TIMEOUT=600
+
+pinot_api() { # <controller-pod> <GET|POST> <path> [max-seconds, default 30]
+  local t="${4:-30}"
+  kubectl -n "$NAMESPACE" exec --request-timeout="$((t + 30))s" "$1" -- curl -sf --max-time "$t" -X "$2" "http://localhost:9000$3"
+}
+
+# Prints "<pauseFlag> <reasonCode> <comment>" for ROLLUP_TABLE; fails if
+# pauseStatus cannot be read.
+rollup_pause_state() { # <controller-pod>
+  local status
+  status="$(pinot_api "$1" GET "/tables/$ROLLUP_TABLE/pauseStatus" 2>/dev/null)" || return 1
+  printf '%s' "$status" | jq -er '"\(.pauseFlag // false) \(.reasonCode) \(.comment)"'
 }
 
 # Prints the controller pod (ordinal 0) of the pinot alias that hosts
@@ -1133,14 +1146,14 @@ flush_rollup() {
   [ -n "$ctrl" ] || { info "table $ROLLUP_TABLE not found on any pinot controller -- nothing to flush"; return 0; }
   log "Flushing $ROLLUP_TABLE consuming segments (controller: $ctrl)"
 
-  status="$(pinot_api "$ctrl" GET "/tables/$ROLLUP_TABLE/pauseStatus" 2>/dev/null)" \
+  status="$(rollup_pause_state "$ctrl")" \
     || { warn "cannot read pauseStatus of $ROLLUP_TABLE"; return 1; }
-  paused="$(printf '%s' "$status" | jq -r '.pauseFlag // false')"
+  paused="${status%% *}" owner="${status#* }"
   if [ "$paused" = "true" ]; then
     # Only pick up a pause of our own (a run killed before its trap could
-    # resume). Anything else -- pinot's resource-limit auto-pause, a pause an
-    # operator set on purpose -- is not ours to lift.
-    owner="$(printf '%s' "$status" | jq -r '"\(.reasonCode) \(.comment)"')"
+    # resume, or one set by hand with our comment). Anything else -- pinot's
+    # resource-limit auto-pause, a pause an operator set on purpose -- is not
+    # ours to lift.
     if [ "$owner" != "ADMINISTRATIVE $ROLLUP_PAUSE_COMMENT" ]; then
       warn "$ROLLUP_TABLE is paused by something else ($owner) -- leaving it as is; resolve that pause, then re-run: $0 flush-rollup -n $NAMESPACE"
       return 1
@@ -1183,13 +1196,37 @@ EOF
 
     # 2. Pause consumption (seals every consuming segment). Armed before the
     # call: the pause can land even if the response is lost.
+    # pauseConsumption seals each consuming segment before answering, so
+    # it gets a long timeout. A timeout or lost response does not mean the
+    # pause failed: pinot sets the pause flag first. Check pauseStatus before
+    # giving up -- resuming a pause that landed only seals another batch of
+    # small segments on the next attempt.
     ROLLUP_RESUME_POD="$ctrl"
-    if ! pinot_api "$ctrl" POST "/tables/$ROLLUP_TABLE/pauseConsumption?comment=$ROLLUP_PAUSE_COMMENT" >/dev/null; then
-      warn "pauseConsumption on $ROLLUP_TABLE failed"
-      rollup_resume || true
-      return 1
+    info "pausing consumption on $ROLLUP_TABLE (seals $total consuming segment(s); can take several minutes)"
+    if pinot_api "$ctrl" POST "/tables/$ROLLUP_TABLE/pauseConsumption?comment=$ROLLUP_PAUSE_COMMENT" "$ROLLUP_PAUSE_TIMEOUT" >/dev/null; then
+      info "consumption paused"
+    else
+      warn "pauseConsumption on $ROLLUP_TABLE did not answer cleanly -- checking whether the pause landed"
+      status="" n=0
+      while [ "$n" -lt 6 ]; do
+        status="$(rollup_pause_state "$ctrl" || true)"
+        [ -n "$status" ] && break
+        n=$((n + 1))
+        sleep 10
+      done
+      if [ "$status" = "true ADMINISTRATIVE $ROLLUP_PAUSE_COMMENT" ]; then
+        info "consumption is paused (ADMINISTRATIVE, $ROLLUP_PAUSE_COMMENT) -- continuing at the seal wait"
+      elif [ "${status%% *}" = "true" ]; then
+        # Paused, but not by us: not ours to lift.
+        ROLLUP_RESUME_POD=""
+        warn "pauseConsumption on $ROLLUP_TABLE failed and the table is paused by something else (${status#* }) -- leaving it as is; resolve that pause, then re-run: $0 flush-rollup -n $NAMESPACE"
+        return 1
+      else
+        warn "pauseConsumption on $ROLLUP_TABLE failed (pauseStatus: ${status:-unreadable})"
+        rollup_resume || true
+        return 1
+      fi
     fi
-    info "consumption paused"
   fi
 
   # 3. Wait until every consuming segment has sealed.
