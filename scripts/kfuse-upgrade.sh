@@ -1207,11 +1207,14 @@ EOF
       info "consumption paused"
     else
       warn "pauseConsumption on $ROLLUP_TABLE did not answer cleanly -- checking whether the pause landed"
+      # Read, then sleep only between failed reads, so the last read comes
+      # after the last sleep (7 reads over ~60s).
       status="" n=0
-      while [ "$n" -lt 6 ]; do
+      while :; do
         status="$(rollup_pause_state "$ctrl" || true)"
         [ -n "$status" ] && break
         n=$((n + 1))
+        [ "$n" -ge 7 ] && break
         sleep 10
       done
       if [ "$status" = "true ADMINISTRATIVE $ROLLUP_PAUSE_COMMENT" ]; then
