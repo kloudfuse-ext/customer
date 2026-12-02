@@ -1604,7 +1604,12 @@ dry_run_diff() {
 # status.currentReplicas on the CURRENT (old) revision -- it would crash-loop
 # again. So before its first delete the watcher sets partition: 0 (the
 # behaviour an unset partition means for rolling, made explicit; helm leaves
-# it in place, since the chart never sets the field). It never touches new-revision pods (a broken new release is not
+# it in place, since the chart never sets the field). The patch is a JSON
+# Patch guarded by the resourceVersion it was decided on, so it cannot
+# overwrite a partition someone set meanwhile, and no pod is deleted until a
+# later poll sees rollingUpdate set AND the controller has observed it
+# (status.observedGeneration >= metadata.generation); deleting earlier could
+# be reconciled from the pre-patch spec and recreate the pod old again. It never touches new-revision pods (a broken new release is not
 # something a delete fixes), pods already terminating, or ordinals below the
 # partition (those are meant to stay old, and would only come back old); the
 # controller only deletes pods while all are Ready, so it never competes for
@@ -1637,19 +1642,19 @@ archive_writer_sts() {
 # call die (that would only end the subshell, with no result written). A
 # failed API read skips that poll; POD_TIMEOUT still bounds the wait.
 archive_writer_watch() { # <result-file> <sts>
-  local out="$1" sts="$2" st gen ogen replicas updated ready rev strat part start sel target held
+  local out="$1" sts="$2" st gen rv ogen replicas updated ready rev strat part start sel target held
   local ru last=-1 deadline stuck p
   deadline=$(( $(date +%s) + POD_TIMEOUT ))
   while :; do
     st="$(kubectl -n "$NAMESPACE" get sts "$sts" -o json 2>/dev/null \
-      | jq -r '[.metadata.generation, (.status.observedGeneration // 0), (.spec.replicas // 0),
+      | jq -r '[.metadata.generation, .metadata.resourceVersion, (.status.observedGeneration // 0), (.spec.replicas // 0),
                 (.status.updatedReplicas // 0), (.status.readyReplicas // 0),
                 (.status.updateRevision // "-"), (.spec.updateStrategy.type // "RollingUpdate"),
                 (.spec.updateStrategy.rollingUpdate.partition // 0), (.spec.ordinals.start // 0),
                 (if .spec.updateStrategy.rollingUpdate == null then "unset" else "set" end),
                 (.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(","))] | @tsv' 2>/dev/null || true)"
     if [ -n "$st" ]; then
-      read -r gen ogen replicas updated ready rev strat part start ru sel <<< "$st"
+      read -r gen rv ogen replicas updated ready rev strat part start ru sel <<< "$st"
       if [ "$strat" != "RollingUpdate" ]; then
         echo "fail: $sts changed to updateStrategy '$strat' during the upgrade -- Kubernetes no longer rolls it; restart its stale pods by hand" > "$out"
         return 1
@@ -1684,13 +1689,19 @@ archive_writer_watch() { # <result-file> <sts>
               | select((now - (($r.lastTransitionTime // .metadata.creationTimestamp) | fromdateiso8601)) >= $grace)
               | .metadata.name' 2>/dev/null || true)"
         if [ -n "$stuck" ] && [ "$ru" = "unset" ]; then
-          if kubectl -n "$NAMESPACE" patch sts "$sts" --type merge \
-               -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":0}}}}' >/dev/null 2>&1; then
-            info "[archive-writer] set rollingUpdate.partition: 0 on $sts so deleted pods come back on the new revision"
+          # Deletes wait for a later poll: the controller must observe the
+          # patch first. A failed resourceVersion test means the spec moved
+          # since this snapshot; the next poll re-reads it.
+          if kubectl -n "$NAMESPACE" patch sts "$sts" --type json -p \
+               "[{\"op\":\"test\",\"path\":\"/metadata/resourceVersion\",\"value\":\"$rv\"},{\"op\":\"add\",\"path\":\"/spec/updateStrategy/rollingUpdate\",\"value\":{\"partition\":0}}]" \
+               >/dev/null 2>&1; then
+            info "[archive-writer] set rollingUpdate.partition: 0 on $sts so deleted pods come back on the new revision; deleting once the controller has observed it"
           else
-            warn "[archive-writer] cannot set rollingUpdate.partition on $sts -- not deleting stuck pods (they would come back old); retrying next poll"
-            stuck=""
+            warn "[archive-writer] could not set rollingUpdate.partition on $sts (spec changed or API error) -- not deleting stuck pods (they would come back old); retrying next poll"
           fi
+          stuck=""
+        elif [ -n "$stuck" ] && [ "$ogen" -lt "$gen" ]; then
+          stuck=""   # controller has not observed the current spec yet
         fi
         for p in $stuck; do
           if kubectl -n "$NAMESPACE" delete pod "$p" --wait=false >/dev/null 2>&1; then
