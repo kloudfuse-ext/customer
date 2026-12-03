@@ -172,7 +172,6 @@ SERVER_HEALTH_TIMEOUT=2700  # pinot server readiness (segment load) per pod
 BATCH_SIZE=0              # --recreate: max pods deleted at once (0 = all)
 ERROR_SEGMENT_TIMEOUT=900 # wait for ERROR segments to clear after the server phase
 LEADER_TIMEOUT=900        # wait for every lead-controller partition to have a MASTER
-STATUS_SEGMENTS=true      # cmd_status also reports ERROR segments
 TOKEN_FILE=""
 SKIP_LOGIN=false
 SKIP_DEPS=false
@@ -188,14 +187,14 @@ ROLLUP_RESUME_POD=""      # controller pod, set while this run has the rollup ta
 TRANSFORMER_RESTORE_REPLICAS=""  # set while this run has metrics-transformer scaled down
 AW_WATCH_PID=""           # background archive-writer rollout watcher, while running
 RESTART_PHASE=false       # set while cmd_upgrade is restarting pods
-ORIG_ARGS="$*"            # for the resume hint
 cleanup() {
   local rc=$?
   # Finish the resume even if the operator hits Ctrl-C again.
   trap '' INT TERM
   if [ "$rc" -ne 0 ] && [ "$RESTART_PHASE" = true ]; then
     warn "the upgrade stopped after pods started restarting (exit $rc). Pods not restarted yet stay on their old revision, and the managed StatefulSets stay on OnDelete (kubectl rollout restart does nothing on them)."
-    warn "To continue, re-run the same command: $0 $ORIG_ARGS"
+    # The original arguments are not echoed: they can carry secrets (--set).
+    warn "To continue, re-run the same command: $0 upgrade with the same values file, version and options as this run"
     warn "It restarts only the pods still pending (old revision, or not yet cycled by a forced restart) and then restores the update strategies. '$0 status -n $NAMESPACE' lists them."
   fi
   if [ -n "$AW_WATCH_PID" ]; then kill "$AW_WATCH_PID" 2>/dev/null || true; fi
@@ -2107,7 +2106,6 @@ cmd_upgrade() {
   finish_archive_writer_watch
 
   log "Phase 4: verify"
-  STATUS_SEGMENTS=false   # error_segment_gate already checked (and only warns)
   cmd_status || die "verification failed -- see stale components above"
   revert_strategies
   RESTART_PHASE=false
@@ -2165,7 +2163,10 @@ cmd_status() {
       fi
     done
   fi
-  if [ "$STATUS_SEGMENTS" = true ] && [ -n "$(pinot_controllers)" ]; then
+  # ERROR segments are a diagnostic of the standalone 'status' command only:
+  # upgrade (error_segment_gate already checked, and only warns) and rollback
+  # call cmd_status to verify rollout convergence, which they do not affect.
+  if [ "$COMMAND" = status ] && [ -n "$(pinot_controllers)" ]; then
     log "Pinot segments in ERROR state"
     local segs rc=0
     segs="$(error_segments)" || rc=$?
