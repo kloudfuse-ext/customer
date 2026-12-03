@@ -11,7 +11,7 @@
 # this script restarts pods in dependency order:
 #   [jobs: pgdb, kafka topics] -> zookeeper -> kafka controller -> kafka broker
 #     -> pinot broker -> pinot controller -> [job: setup-pinot]
-#     -> pinot server realtime/offline -> pinot minion
+#     -> pinot server offline -> pinot server realtime -> pinot minion
 # restarting only StatefulSets whose revision actually changed. The pinot
 # controller comes up on the new version BEFORE setup-pinot is awaited (new
 # table configs may not validate against the old controller); servers restart
@@ -64,9 +64,21 @@
 #   -r <release>          Helm release name (default: kfuse)
 #   -f <values.yaml>      Additional values file (repeatable)
 #   --set k=v             Extra helm --set (repeatable)
+#   Restart modes ('upgrade' / 'rollback'):
+#     zookeeper, kafka-controller        always rolling (one pod at a time)
+#     kafka-broker, pinot-server-offline,
+#     pinot-server-realtime, pinot-minion recreate by default: all stale pods
+#                                         deleted at once (or --batch-size at
+#                                         a time), then awaited
+#     pinot-broker, pinot-controller     rolling by default
+#   'restart' rolls everything by default.
+#   --rolling <glob>      Restart matching STS (name or class) one pod at a
+#                         time instead of recreating them (repeatable); wins
+#                         over --recreate. e.g. --rolling kafka-broker
 #   --recreate <glob>     Restart matching STS (name or class) by deleting all
 #                         pods at once instead of one-by-one (repeatable).
-#                         e.g. --recreate 'pinot-server-*' --recreate pinot-minion
+#                         Needed only for classes that roll by default, or
+#                         with 'restart'. e.g. --recreate pinot-broker
 #   --recreate-together <glob,glob,...>
 #                         Recreate ALL matching STS (names or classes) as one
 #                         group: every stale pod across the group is deleted
@@ -89,9 +101,9 @@
 #                         Timeout for each pinot server's readiness check
 #                         after its restart; segment loading can take tens of
 #                         minutes (default: 2700)
-#   --batch-size <N>      With --recreate / --recreate-together: delete at most
-#                         N pods at a time, waiting for each batch to be Ready
-#                         and healthy before the next (default: all at once).
+#   --batch-size <N>      For every recreated STS: delete at most N pods at a
+#                         time, waiting for each batch to be Ready and
+#                         healthy before the next (default: all at once).
 #                         A --recreate-together batch takes pods round-robin
 #                         across its StatefulSets.
 #   --error-segment-timeout <sec>
@@ -125,10 +137,11 @@
 # 'restart <glob>' instead cycles every pod of the matching StatefulSets and
 # does not restore update strategies.
 #
-# Classes (for --recreate / --force-restart / restart):
+# Classes (for --recreate / --rolling / --force-restart / restart):
 #   zookeeper kafka-controller kafka-broker pinot-broker pinot-controller
-#   pinot-server-realtime pinot-server-offline pinot-minion
-#   (zookeeper is always rolled one pod at a time, never recreated)
+#   pinot-server-offline pinot-server-realtime pinot-minion
+#   (zookeeper and kafka-controller are always rolled one pod at a time,
+#   never recreated)
 
 set -euo pipefail
 # Disable pathname expansion: user-supplied globs (--recreate '*') and the
@@ -149,7 +162,25 @@ REGISTRY_HOST="us-east1-docker.pkg.dev"
 # minion task types), and the job retries (backoffLimit 100) until it's up.
 # The pinot broker restarts before the pinot controller.
 PRE_SETUP_CLASSES="zookeeper kafka-controller kafka-broker pinot-broker pinot-controller"
-POST_SETUP_CLASSES="pinot-server-realtime pinot-server-offline pinot-minion"
+# Offline servers restart before realtime ones: completed realtime segments
+# are relocated onto the offline servers, and once realtime servers run the
+# new version they write segments (and the new table config, e.g. new
+# forward-index codecs) that an offline server still on the old version
+# cannot load -- they go to ERROR (bugzilla#1862 items 1-2). With offline
+# first, relocation only ever targets upgraded offline servers.
+POST_SETUP_CLASSES="pinot-server-offline pinot-server-realtime pinot-minion"
+# Restart mode per class (upgrade / rollback; see restart_mode):
+#   - always rolling, one pod at a time: quorum members, never mass-deleted
+#   - recreate by default (delete the stale pods at once, or --batch-size at a
+#     time): shortens the window where old and new versions run side by side
+#     (bugzilla#1862); --rolling <glob> opts a StatefulSet back into rolling
+#   - everything else rolling by default (pinot broker / controller: all at
+#     once would take queries / the lead controller down); --recreate opts in
+ALWAYS_ROLLING_CLASSES="zookeeper kafka-controller"
+DEFAULT_RECREATE_CLASSES="kafka-broker pinot-server-offline pinot-server-realtime pinot-minion"
+# Rollback goes the other way: realtime first, so the (rolled-back) realtime
+# servers stop writing new-version segments before offline ones roll back.
+ROLLBACK_POST_SETUP_CLASSES="pinot-server-realtime pinot-server-offline pinot-minion"
 CLASS_ORDER="$PRE_SETUP_CLASSES $POST_SETUP_CLASSES"
 
 # Static-name jobs recreated by every upgrade (ttlSecondsAfterFinished: 60).
@@ -164,12 +195,13 @@ CHART_DIR="$REPO_ROOT/kfuse"
 VALUES_ARGS=""            # accumulated "-f <file>" args (paths must not contain spaces)
 SET_ARGS=""
 RECREATE_GLOBS=""
+ROLLING_GLOBS=""          # --rolling: restart one pod at a time instead of recreating
 RECREATE_GROUPS=""        # space-separated groups, each a comma-separated glob list
 FORCE_GLOBS=""
 JOB_TIMEOUT=1800
 POD_TIMEOUT=900
 SERVER_HEALTH_TIMEOUT=2700  # pinot server readiness (segment load) per pod
-BATCH_SIZE=0              # --recreate: max pods deleted at once (0 = all)
+BATCH_SIZE=0              # recreate: max pods deleted at once (0 = all)
 ERROR_SEGMENT_TIMEOUT=900 # wait for ERROR segments to clear after the server phase
 LEADER_TIMEOUT=900        # wait for every lead-controller partition to have a MASTER
 TOKEN_FILE=""
@@ -271,6 +303,7 @@ while [ $# -gt 0 ]; do
     -f) VALUES_ARGS="$VALUES_ARGS -f $2"; shift 2 ;;
     --set) SET_ARGS="$SET_ARGS --set $2"; shift 2 ;;
     --recreate) RECREATE_GLOBS="$RECREATE_GLOBS $2"; shift 2 ;;
+    --rolling) ROLLING_GLOBS="$ROLLING_GLOBS $2"; shift 2 ;;
     --recreate-together) RECREATE_GROUPS="$RECREATE_GROUPS $2"; shift 2 ;;
     --force-restart) FORCE_GLOBS="$FORCE_GLOBS $2"; shift 2 ;;
     --chart-dir) CHART_DIR="$2"; shift 2 ;;
@@ -299,9 +332,6 @@ set -- $POSITIONAL
 for _v in POD_TIMEOUT JOB_TIMEOUT SERVER_HEALTH_TIMEOUT BATCH_SIZE ERROR_SEGMENT_TIMEOUT LEADER_TIMEOUT; do
   case "${!_v}" in ''|*[!0-9]*) die "$_v must be a non-negative integer (got '${!_v}')" ;; esac
 done
-if [ "$BATCH_SIZE" -gt 0 ] && [ -z "${RECREATE_GLOBS// /}" ] && [ -z "${RECREATE_GROUPS// /}" ]; then
-  warn "--batch-size applies only to --recreate / --recreate-together StatefulSets; none given, so it has no effect"
-fi
 
 # ---------------------------------------------------------------------------
 # OnDelete values injection (script-owned; see design doc section 5.1)
@@ -404,11 +434,29 @@ matches_any() { # <name> <class> <glob list...>
   return 1
 }
 
+# Prints the restart mode of <sts>/<class>: "rolling" or "recreate".
+# Precedence: always-rolling class (quorum) > --rolling > --recreate >
+# the class default (DEFAULT_RECREATE_CLASSES).
+restart_mode() { # <sts> <class>
+  local sts="$1" class="$2"
+  # shellcheck disable=SC2086
+  if matches_any "$class" "$class" $ALWAYS_ROLLING_CLASSES; then echo rolling
+  elif matches_any "$sts" "$class" $ROLLING_GLOBS; then echo rolling
+  elif matches_any "$sts" "$class" $RECREATE_GLOBS; then echo recreate
+  elif matches_any "$class" "$class" $DEFAULT_RECREATE_CLASSES; then echo recreate
+  else echo rolling
+  fi
+}
+
 # 1-based index of the first --recreate-together group matching <sts>/<class>,
-# or nothing. Zookeeper is never grouped (never mass-delete a quorum).
+# or nothing. A StatefulSet that restart_mode keeps rolling (quorum members,
+# --rolling) is never grouped.
 recreate_group_of() { # <sts> <class>
   local sts="$1" class="$2" grp i=0
-  [ "$class" = "zookeeper" ] && return 0
+  # shellcheck disable=SC2086
+  matches_any "$class" "$class" $ALWAYS_ROLLING_CLASSES && return 0
+  # shellcheck disable=SC2086
+  matches_any "$sts" "$class" $ROLLING_GLOBS && return 0
   for grp in $RECREATE_GROUPS; do
     i=$((i + 1))
     # shellcheck disable=SC2046
@@ -759,11 +807,9 @@ recreate_pods() { # <plan-file>
 }
 
 restart_one_sts() { # <sts> <class> <replicas>
-  local sts="$1" class="$2" replicas="$3" mode="rolling" stale pod old_uid uids spec
+  local sts="$1" class="$2" replicas="$3" mode stale pod old_uid uids spec
   wait_sts_observed "$sts"
-  # shellcheck disable=SC2086
-  matches_any "$sts" "$class" $RECREATE_GLOBS && mode="recreate"
-  [ "$class" = "zookeeper" ] && mode="rolling"   # never mass-delete a quorum
+  mode="$(restart_mode "$sts" "$class")"
 
   stale="$(restart_targets "$sts" "$class" "$replicas")"
   # shellcheck disable=SC2086
@@ -892,10 +938,8 @@ plan_restarts() {
   for class in $CLASS_ORDER; do
     while read -r sts c replicas; do
       [ "$c" = "$class" ] || continue
-      local stale mode="rolling" action g
-      # shellcheck disable=SC2086
-      matches_any "$sts" "$c" $RECREATE_GLOBS && mode="recreate"
-      [ "$c" = "zookeeper" ] && mode="rolling"
+      local stale mode action g
+      mode="$(restart_mode "$sts" "$c")"
       g="$(recreate_group_of "$sts" "$c")"
       [ -n "$g" ] && mode="recreate-together #$g"
       stale="$(pending_pods "$sts" "$replicas")"
@@ -2098,7 +2142,7 @@ cmd_upgrade() {
     wait_lead_controllers
   fi
 
-  log "Phase 3b: data-plane restarts (pinot servers -> minion)"
+  log "Phase 3b: data-plane restarts (pinot offline servers -> realtime servers -> minion)"
   # shellcheck disable=SC2086
   run_restart_classes $POST_SETUP_CLASSES
   [ "$IS_INSTALL" = false ] && error_segment_gate
@@ -2204,6 +2248,10 @@ cmd_restart() {
   acquire_lock
   # 'restart' implies the user wants a restart even if revisions are current.
   FORCE_GLOBS="$FORCE_GLOBS $pattern"
+  # An ad-hoc restart of a running cluster has no mixed-version window to
+  # shorten: everything rolls one pod at a time unless --recreate /
+  # --recreate-together asks otherwise.
+  DEFAULT_RECREATE_CLASSES=""
   # shellcheck disable=SC2086
   restart_from_list "$WORKDIR/sel.list" $CLASS_ORDER
 }
@@ -2300,7 +2348,7 @@ cmd_rollback() {
     FORCE_GLOBS="$FORCE_GLOBS pinot-server-realtime pinot-server-offline"
   fi
   # shellcheck disable=SC2086
-  run_restart_classes $POST_SETUP_CLASSES
+  run_restart_classes $ROLLBACK_POST_SETUP_CLASSES
   cmd_status
   revert_strategies
 }
