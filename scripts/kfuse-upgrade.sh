@@ -11,7 +11,7 @@
 # this script restarts pods in dependency order:
 #   [jobs: pgdb, kafka topics] -> zookeeper -> kafka controller -> kafka broker
 #     -> pinot broker -> pinot controller -> [job: setup-pinot]
-#     -> pinot server realtime/offline -> pinot minion
+#     -> pinot server offline -> pinot server realtime -> pinot minion
 # restarting only StatefulSets whose revision actually changed. The pinot
 # controller comes up on the new version BEFORE setup-pinot is awaited (new
 # table configs may not validate against the old controller); servers restart
@@ -64,9 +64,21 @@
 #   -r <release>          Helm release name (default: kfuse)
 #   -f <values.yaml>      Additional values file (repeatable)
 #   --set k=v             Extra helm --set (repeatable)
+#   Restart modes ('upgrade' / 'rollback'):
+#     zookeeper, kafka-controller        always rolling (one pod at a time)
+#     kafka-broker, pinot-server-offline,
+#     pinot-server-realtime, pinot-minion recreate by default: all stale pods
+#                                         deleted at once (or --batch-size at
+#                                         a time), then awaited
+#     pinot-broker, pinot-controller     rolling by default
+#   'restart' rolls everything by default.
+#   --rolling <glob>      Restart matching STS (name or class) one pod at a
+#                         time instead of recreating them (repeatable); wins
+#                         over --recreate. e.g. --rolling kafka-broker
 #   --recreate <glob>     Restart matching STS (name or class) by deleting all
 #                         pods at once instead of one-by-one (repeatable).
-#                         e.g. --recreate 'pinot-server-*' --recreate pinot-minion
+#                         Needed only for classes that roll by default, or
+#                         with 'restart'. e.g. --recreate pinot-broker
 #   --recreate-together <glob,glob,...>
 #                         Recreate ALL matching STS (names or classes) as one
 #                         group: every stale pod across the group is deleted
@@ -85,6 +97,23 @@
 #   --skip-deps           Skip 'helm dep update' for local installs
 #   --job-timeout <sec>   Timeout waiting for each job (default: 1800)
 #   --pod-timeout <sec>   Timeout waiting for each pod (default: 900)
+#   --server-health-timeout <sec>
+#                         Timeout for each pinot server's readiness check
+#                         after its restart; segment loading can take tens of
+#                         minutes (default: 2700)
+#   --batch-size <N>      For every recreated STS: delete at most N pods at a
+#                         time, waiting for each batch to be Ready and
+#                         healthy before the next (default: all at once).
+#                         A --recreate-together batch takes pods round-robin
+#                         across its StatefulSets.
+#   --error-segment-timeout <sec>
+#                         After the server restarts, ERROR segments are reset
+#                         once and awaited this long; any left only warn
+#                         (default: 900)
+#   --leader-timeout <sec>
+#                         Before the server restarts, wait this long for every
+#                         lead-controller partition to have a MASTER; on
+#                         timeout it warns and continues (default: 900)
 #   --yes                 Don't prompt before the restart phase
 #   --skip-rollup-flush   Skip the pre-upgrade metrics-transformer scale-down
 #                         and kf_metrics_rollup flush
@@ -98,10 +127,21 @@
 #   --dry-run             (upgrade) render with --dry-run=server and diff
 #                         against the live release manifest; no changes made
 #
-# Classes (for --recreate / --force-restart / restart):
+# Resuming: if an upgrade stops partway through the restarts (a timeout, a
+# failed health check, Ctrl-C), re-run the same 'upgrade' command. helm is a
+# no-op for an unchanged release; the restart phases pick up only the pods
+# still pending -- those not on the new revision, plus, when the schemas
+# changed, server pods not yet cycled since (kept in the StatefulSet
+# annotation kfuse-upgrade/force-restart-before) -- and the update
+# strategies are restored at the end. 'status' lists what is pending.
+# 'restart <glob>' instead cycles every pod of the matching StatefulSets and
+# does not restore update strategies.
+#
+# Classes (for --recreate / --rolling / --force-restart / restart):
 #   zookeeper kafka-controller kafka-broker pinot-broker pinot-controller
-#   pinot-server-realtime pinot-server-offline pinot-minion
-#   (zookeeper is always rolled one pod at a time, never recreated)
+#   pinot-server-offline pinot-server-realtime pinot-minion
+#   (zookeeper and kafka-controller are always rolled one pod at a time,
+#   never recreated)
 
 set -euo pipefail
 # Disable pathname expansion: user-supplied globs (--recreate '*') and the
@@ -122,7 +162,25 @@ REGISTRY_HOST="us-east1-docker.pkg.dev"
 # minion task types), and the job retries (backoffLimit 100) until it's up.
 # The pinot broker restarts before the pinot controller.
 PRE_SETUP_CLASSES="zookeeper kafka-controller kafka-broker pinot-broker pinot-controller"
-POST_SETUP_CLASSES="pinot-server-realtime pinot-server-offline pinot-minion"
+# Offline servers restart before realtime ones: completed realtime segments
+# are relocated onto the offline servers, and once realtime servers run the
+# new version they write segments (and the new table config, e.g. new
+# forward-index codecs) that an offline server still on the old version
+# cannot load -- they go to ERROR (bugzilla#1862 items 1-2). With offline
+# first, relocation only ever targets upgraded offline servers.
+POST_SETUP_CLASSES="pinot-server-offline pinot-server-realtime pinot-minion"
+# Restart mode per class (upgrade / rollback; see restart_mode):
+#   - always rolling, one pod at a time: quorum members, never mass-deleted
+#   - recreate by default (delete the stale pods at once, or --batch-size at a
+#     time): shortens the window where old and new versions run side by side
+#     (bugzilla#1862); --rolling <glob> opts a StatefulSet back into rolling
+#   - everything else rolling by default (pinot broker / controller: all at
+#     once would take queries / the lead controller down); --recreate opts in
+ALWAYS_ROLLING_CLASSES="zookeeper kafka-controller"
+DEFAULT_RECREATE_CLASSES="kafka-broker pinot-server-offline pinot-server-realtime pinot-minion"
+# Rollback goes the other way: realtime first, so the (rolled-back) realtime
+# servers stop writing new-version segments before offline ones roll back.
+ROLLBACK_POST_SETUP_CLASSES="pinot-server-realtime pinot-server-offline pinot-minion"
 CLASS_ORDER="$PRE_SETUP_CLASSES $POST_SETUP_CLASSES"
 
 # Static-name jobs recreated by every upgrade (ttlSecondsAfterFinished: 60).
@@ -137,10 +195,15 @@ CHART_DIR="$REPO_ROOT/kfuse"
 VALUES_ARGS=""            # accumulated "-f <file>" args (paths must not contain spaces)
 SET_ARGS=""
 RECREATE_GLOBS=""
+ROLLING_GLOBS=""          # --rolling: restart one pod at a time instead of recreating
 RECREATE_GROUPS=""        # space-separated groups, each a comma-separated glob list
 FORCE_GLOBS=""
 JOB_TIMEOUT=1800
 POD_TIMEOUT=900
+SERVER_HEALTH_TIMEOUT=2700  # pinot server readiness (segment load) per pod
+BATCH_SIZE=0              # recreate: max pods deleted at once (0 = all)
+ERROR_SEGMENT_TIMEOUT=900 # wait for ERROR segments to clear after the server phase
+LEADER_TIMEOUT=900        # wait for every lead-controller partition to have a MASTER
 TOKEN_FILE=""
 SKIP_LOGIN=false
 SKIP_DEPS=false
@@ -155,9 +218,17 @@ LOCK_HELD=false
 ROLLUP_RESUME_POD=""      # controller pod, set while this run has the rollup table paused
 TRANSFORMER_RESTORE_REPLICAS=""  # set while this run has metrics-transformer scaled down
 AW_WATCH_PID=""           # background archive-writer rollout watcher, while running
+RESTART_PHASE=false       # set while cmd_upgrade is restarting pods
 cleanup() {
+  local rc=$?
   # Finish the resume even if the operator hits Ctrl-C again.
   trap '' INT TERM
+  if [ "$rc" -ne 0 ] && [ "$RESTART_PHASE" = true ]; then
+    warn "the upgrade stopped after pods started restarting (exit $rc). Pods not restarted yet stay on their old revision, and the managed StatefulSets stay on OnDelete (kubectl rollout restart does nothing on them)."
+    # The original arguments are not echoed: they can carry secrets (--set).
+    warn "To continue, re-run the same command: $0 upgrade with the same values file, version and options as this run"
+    warn "It restarts only the pods still pending (old revision, or not yet cycled by a forced restart) and then restores the update strategies. '$0 status -n $NAMESPACE' lists them."
+  fi
   if [ -n "$AW_WATCH_PID" ]; then kill "$AW_WATCH_PID" 2>/dev/null || true; fi
   rollup_resume || true
   transformer_restore || true
@@ -206,10 +277,12 @@ acquire_lock() {
   fi
 }
 
-log()  { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
-info() { printf '    %s\n' "$*"; }
-warn() { printf '    \033[33mWARNING: %s\033[0m\n' "$*" >&2; }
-die()  { printf '\033[31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
+# Every line carries a timestamp, so a long run can be followed (and a
+# failure placed) from the log alone.
+log()  { printf '\n\033[1m==> [%s] %s\033[0m\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$*"; }
+info() { printf '    [%s] %s\n' "$(date '+%H:%M:%S')" "$*"; }
+warn() { printf '    [%s] \033[33mWARNING: %s\033[0m\n' "$(date '+%H:%M:%S')" "$*" >&2; }
+die()  { printf '[%s] \033[31mERROR: %s\033[0m\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$*" >&2; exit 1; }
 
 need() { command -v "$1" >/dev/null 2>&1 || die "required tool not found: $1"; }
 
@@ -230,6 +303,7 @@ while [ $# -gt 0 ]; do
     -f) VALUES_ARGS="$VALUES_ARGS -f $2"; shift 2 ;;
     --set) SET_ARGS="$SET_ARGS --set $2"; shift 2 ;;
     --recreate) RECREATE_GLOBS="$RECREATE_GLOBS $2"; shift 2 ;;
+    --rolling) ROLLING_GLOBS="$ROLLING_GLOBS $2"; shift 2 ;;
     --recreate-together) RECREATE_GROUPS="$RECREATE_GROUPS $2"; shift 2 ;;
     --force-restart) FORCE_GLOBS="$FORCE_GLOBS $2"; shift 2 ;;
     --chart-dir) CHART_DIR="$2"; shift 2 ;;
@@ -238,6 +312,10 @@ while [ $# -gt 0 ]; do
     --skip-deps) SKIP_DEPS=true; shift ;;
     --job-timeout) JOB_TIMEOUT="$2"; shift 2 ;;
     --pod-timeout) POD_TIMEOUT="$2"; shift 2 ;;
+    --server-health-timeout) SERVER_HEALTH_TIMEOUT="$2"; shift 2 ;;
+    --batch-size) BATCH_SIZE="$2"; shift 2 ;;
+    --error-segment-timeout) ERROR_SEGMENT_TIMEOUT="$2"; shift 2 ;;
+    --leader-timeout) LEADER_TIMEOUT="$2"; shift 2 ;;
     --yes|-y) ASSUME_YES=true; shift ;;
     --dry-run) DRY_RUN=true; shift ;;
     --skip-rollup-flush) SKIP_ROLLUP_FLUSH=true; shift ;;
@@ -250,6 +328,10 @@ while [ $# -gt 0 ]; do
 done
 # shellcheck disable=SC2086
 set -- $POSITIONAL
+
+for _v in POD_TIMEOUT JOB_TIMEOUT SERVER_HEALTH_TIMEOUT BATCH_SIZE ERROR_SEGMENT_TIMEOUT LEADER_TIMEOUT; do
+  case "${!_v}" in ''|*[!0-9]*) die "$_v must be a non-negative integer (got '${!_v}')" ;; esac
+done
 
 # ---------------------------------------------------------------------------
 # OnDelete values injection (script-owned; see design doc section 5.1)
@@ -352,11 +434,29 @@ matches_any() { # <name> <class> <glob list...>
   return 1
 }
 
+# Prints the restart mode of <sts>/<class>: "rolling" or "recreate".
+# Precedence: always-rolling class (quorum) > --rolling > --recreate >
+# the class default (DEFAULT_RECREATE_CLASSES).
+restart_mode() { # <sts> <class>
+  local sts="$1" class="$2"
+  # shellcheck disable=SC2086
+  if matches_any "$class" "$class" $ALWAYS_ROLLING_CLASSES; then echo rolling
+  elif matches_any "$sts" "$class" $ROLLING_GLOBS; then echo rolling
+  elif matches_any "$sts" "$class" $RECREATE_GLOBS; then echo recreate
+  elif matches_any "$class" "$class" $DEFAULT_RECREATE_CLASSES; then echo recreate
+  else echo rolling
+  fi
+}
+
 # 1-based index of the first --recreate-together group matching <sts>/<class>,
-# or nothing. Zookeeper is never grouped (never mass-delete a quorum).
+# or nothing. A StatefulSet that restart_mode keeps rolling (quorum members,
+# --rolling) is never grouped.
 recreate_group_of() { # <sts> <class>
   local sts="$1" class="$2" grp i=0
-  [ "$class" = "zookeeper" ] && return 0
+  # shellcheck disable=SC2086
+  matches_any "$class" "$class" $ALWAYS_ROLLING_CLASSES && return 0
+  # shellcheck disable=SC2086
+  matches_any "$sts" "$class" $ROLLING_GLOBS && return 0
   for grp in $RECREATE_GROUPS; do
     i=$((i + 1))
     # shellcheck disable=SC2046
@@ -396,15 +496,47 @@ pod_ready() {
   [ "$(kubectl -n "$NAMESPACE" get pod "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = "True" ]
 }
 
-# Pods of <sts> not on the current updateRevision, highest ordinal first.
-stale_pods() { # <sts> <replicas>
-  local sts="$1" replicas="$2" rev pod i out=""
+# A forced server restart (schema change) is recorded on each server
+# StatefulSet as this annotation, holding the UTC time it was decided, and
+# removed once that StatefulSet has fully restarted. A pod created before
+# that time has not been cycled yet, so a re-run after an interrupted run
+# still restarts it, even though its revision is current (the schema diff
+# that triggered the force is gone by then: helm already applied it).
+# The time comes from this machine's clock and is compared with pod
+# creationTimestamps from the API server. Skew only matters for pods created
+# within the skew of the decision, and the decision is made minutes after
+# helm applied (so after any scale-up pods were created).
+FORCE_ANNOTATION="kfuse-upgrade/force-restart-before"
+
+sts_force_before() { # <sts>
+  kubectl -n "$NAMESPACE" get sts "$1" -o "jsonpath={.metadata.annotations.kfuse-upgrade/force-restart-before}" 2>/dev/null || true
+}
+
+sts_mark_force() { # <sts> <utc-timestamp>
+  kubectl -n "$NAMESPACE" annotate sts "$1" --overwrite "$FORCE_ANNOTATION=$2" >/dev/null 2>&1 \
+    || warn "$1: cannot record the forced restart ($FORCE_ANNOTATION) -- if this run is interrupted, finish it with: $0 restart $1 -n $NAMESPACE"
+}
+
+sts_clear_force() { # <sts>
+  [ -n "$(sts_force_before "$1")" ] || return 0
+  kubectl -n "$NAMESPACE" annotate sts "$1" "${FORCE_ANNOTATION}-" >/dev/null 2>&1 \
+    || warn "$1: cannot remove annotation $FORCE_ANNOTATION -- remove it by hand: kubectl -n $NAMESPACE annotate sts $1 ${FORCE_ANNOTATION}-"
+}
+
+# Pods of <sts> still to restart, highest ordinal first: not on the current
+# updateRevision, or created before a pending forced restart.
+pending_pods() { # <sts> <replicas>
+  local sts="$1" replicas="$2" rev before i pod line prev created out=""
   rev="$(sts_update_revision "$sts")"
+  before="$(sts_force_before "$sts")"
   i=$((replicas - 1))
   while [ "$i" -ge 0 ]; do
     pod="${sts}-${i}"
-    if kubectl -n "$NAMESPACE" get pod "$pod" >/dev/null 2>&1; then
-      [ "$(pod_revision "$pod")" != "$rev" ] && out="$out $pod"
+    if line="$(kubectl -n "$NAMESPACE" get pod "$pod" -o jsonpath='{.metadata.labels.controller-revision-hash} {.metadata.creationTimestamp}' 2>/dev/null)"; then
+      prev="${line%% *}" created="${line#* }"
+      if [ "$prev" != "$rev" ] || { [ -n "$before" ] && [[ "$created" < "$before" ]]; }; then
+        out="$out $pod"
+      fi
     fi
     i=$((i - 1))
   done
@@ -594,14 +726,18 @@ kafka_quorum_check() { # <pod>
 # disables the pinot readiness probes by default (server/broker), so pod
 # Ready only proves the container started. Ports are the pinot chart
 # defaults (controller.ports.admin/broker.ports.admin/server.ports.admin).
-pinot_health() { # <pod> <url-path-with-port>
-  local pod="$1" url="$2" tries=0 max=$(( POD_TIMEOUT / 5 ))
+pinot_health() { # <pod> <url-path-with-port> [timeout-sec, default POD_TIMEOUT]
+  local pod="$1" url="$2" timeout="${3:-$POD_TIMEOUT}" tries=0 start flag
+  start=$(date +%s)
+  flag="--pod-timeout"; [ "$timeout" = "$POD_TIMEOUT" ] || flag="--server-health-timeout"
   while :; do
     kubectl -n "$NAMESPACE" exec --request-timeout=60s "$pod" -- curl -sf --max-time 5 "http://localhost:$url" >/dev/null 2>&1 \
-      && { info "$pod: healthy ($url)"; return 0; }
+      && { info "$pod: healthy ($url) after $(( $(date +%s) - start ))s"; return 0; }
     tries=$((tries + 1))
-    [ "$tries" -eq 1 ] && info "waiting for $pod health ($url)..."
-    [ "$tries" -ge "$max" ] && die "$pod not healthy on $url after ${POD_TIMEOUT}s (segment reload can be slow -- raise --pod-timeout if legitimate)"
+    [ "$tries" -eq 1 ] && info "waiting for $pod health ($url, up to ${timeout}s)..."
+    [ $((tries % 60)) -eq 0 ] && info "$pod still not healthy on $url after $(( $(date +%s) - start ))s..."
+    [ $(( $(date +%s) - start )) -ge "$timeout" ] \
+      && die "$pod not healthy on $url after ${timeout}s (segment reload can be slow -- raise $flag if legitimate)"
     sleep 5
   done
 }
@@ -613,7 +749,7 @@ health_gate() { # <class> <pod> <replicas>
     pinot-controller)       pinot_health "$2" "9000/health" ;;
     pinot-broker)           pinot_health "$2" "8099/health" ;;
     pinot-server-realtime|pinot-server-offline)
-                            pinot_health "$2" "8097/health/readiness" ;;
+                            pinot_health "$2" "8097/health/readiness" "$SERVER_HEALTH_TIMEOUT" ;;
     *) : ;;  # kafka broker (URP gate: future work, doc 6.9) + minion rely on pod readiness
   esac
 }
@@ -635,16 +771,45 @@ restart_targets() { # <sts> <class> <replicas>
     while [ "$pod" -ge 0 ]; do out="$out ${sts}-${pod}"; pod=$((pod - 1)); done
     echo "$out"
   else
-    stale_pods "$sts" "$replicas"
+    pending_pods "$sts" "$replicas"
   fi
 }
 
+# Deletes the pods in <plan-file> ("pod class replicas" lines, in order), at
+# most BATCH_SIZE at a time (all at once when 0), and waits for each batch to
+# be Ready on the new revision and healthy before deleting the next.
+# Pods are addressed by ordinal name, never by label (pinot aliases share
+# identical labels). kubectl delete bypasses PodDisruptionBudgets by design.
+# --ignore-not-found: a force-listed ordinal may be absent (or vanish between
+# the scan and the delete); the readiness wait converges it. Pre-delete UIDs
+# let the wait tell the replacement from the old pod still Terminating (an
+# absent pod yields "", disabling the check).
+recreate_pods() { # <plan-file>
+  local plan="$1" total size nb b=0 bf pods uids pod class replicas spec
+  total=$(wc -l < "$plan" | tr -d ' ')
+  [ "$total" -gt 0 ] || return 0
+  size="$BATCH_SIZE"
+  { [ "$size" -gt 0 ] && [ "$size" -lt "$total" ]; } || size="$total"
+  nb=$(( (total + size - 1) / size ))
+  awk -v n="$size" -v d="$WORKDIR" '{ print > (d "/recreate.batch." int((NR - 1) / n)) }' "$plan"
+  while [ "$b" -lt "$nb" ]; do
+    bf="$WORKDIR/recreate.batch.$b"
+    pods="$(awk '{ printf " %s", $1 }' "$bf")"
+    [ "$nb" -gt 1 ] && info "batch $((b + 1))/$nb ($(wc -l < "$bf" | tr -d ' ') of $total pods):$pods"
+    uids=""
+    for pod in $pods; do uids="$uids ${pod}=$(pod_uid "$pod")"; done
+    # shellcheck disable=SC2086
+    kubectl -n "$NAMESPACE" delete pod $pods --wait=false --ignore-not-found
+    for spec in $uids; do wait_pod_ready "${spec%%=*}" "${spec#*=}"; done
+    while read -r pod class replicas <&3; do health_gate "$class" "$pod" "$replicas"; done 3< "$bf"
+    b=$((b + 1))
+  done
+}
+
 restart_one_sts() { # <sts> <class> <replicas>
-  local sts="$1" class="$2" replicas="$3" mode="rolling" stale pod old_uid uids spec
+  local sts="$1" class="$2" replicas="$3" mode stale pod old_uid uids spec
   wait_sts_observed "$sts"
-  # shellcheck disable=SC2086
-  matches_any "$sts" "$class" $RECREATE_GLOBS && mode="recreate"
-  [ "$class" = "zookeeper" ] && mode="rolling"   # never mass-delete a quorum
+  mode="$(restart_mode "$sts" "$class")"
 
   stale="$(restart_targets "$sts" "$class" "$replicas")"
   # shellcheck disable=SC2086
@@ -652,25 +817,17 @@ restart_one_sts() { # <sts> <class> <replicas>
   if [ -z "${stale// /}" ]; then
     info "$sts: up to date -- verifying all $replicas ordinals (readiness + health)"
     verify_component "$sts" "$class" "$replicas"
+    sts_clear_force "$sts"
     return 0
   fi
 
   log "Restarting $sts ($class, mode=$mode):$stale"
   if [ "$mode" = "recreate" ]; then
-    # OnDelete + podManagementPolicy: Parallel => all replacements come up
-    # at once on the new revision. Pods are always addressed by ordinal
-    # name, never by label (pinot aliases share identical labels).
-    # NOTE: kubectl delete bypasses PodDisruptionBudgets by design here.
-    # --ignore-not-found: a force-listed ordinal may be absent (or vanish
-    # between the scan and the delete); the readiness wait converges it.
-    # Pre-delete UIDs let the wait distinguish the replacement pod from the
-    # old one still Terminating (an absent pod yields "", disabling the check).
-    uids=""
-    for pod in $stale; do uids="$uids ${pod}=$(pod_uid "$pod")"; done
-    # shellcheck disable=SC2086
-    kubectl -n "$NAMESPACE" delete pod $stale --wait=false --ignore-not-found
-    for spec in $uids; do wait_pod_ready "${spec%%=*}" "${spec#*=}"; done
-    for pod in $stale; do health_gate "$class" "$pod" "$replicas"; done
+    # OnDelete + podManagementPolicy: Parallel => all replacements of a batch
+    # come up at once on the new revision.
+    : > "$WORKDIR/recreate.plan"
+    for pod in $stale; do echo "$pod $class $replicas" >> "$WORKDIR/recreate.plan"; done
+    recreate_pods "$WORKDIR/recreate.plan"
   else
     for pod in $stale; do
       old_uid="$(pod_uid "$pod")"
@@ -688,6 +845,7 @@ restart_one_sts() { # <sts> <class> <replicas>
   # Converge only the ordinals the restart loops above did not already
   # verify (missing pods / scale-ups); on a full restart this is a no-op.
   verify_component "$sts" "$class" "$replicas" "$stale"
+  sts_clear_force "$sts"
   info "$sts: all $replicas replicas Ready and healthy on new revision"
 }
 
@@ -697,7 +855,7 @@ restart_one_sts() { # <sts> <class> <replicas>
 # concurrently instead of one StatefulSet at a time. Readiness and health
 # are then gated per pod, as in restart_one_sts's recreate mode.
 restart_group() { # <list-file>
-  local list="$1" sts class replicas stale pods="" uids="" names="" pod spec
+  local list="$1" sts class replicas stale pods="" names="" pod i
   : > "$WORKDIR/group.plan"
   while read -r sts class replicas; do
     wait_sts_observed "$sts"
@@ -716,18 +874,20 @@ restart_group() { # <list-file>
   if [ -n "${pods// /}" ]; then
     log "Recreating together:$names"
     info "pods:$pods"
-    # Same delete/wait contract as restart_one_sts's recreate mode: ordinal
-    # names only, PDBs bypassed, UIDs captured to detect the replacement.
-    for pod in $pods; do uids="$uids ${pod}=$(pod_uid "$pod")"; done
-    # shellcheck disable=SC2086
-    kubectl -n "$NAMESPACE" delete pod $pods --wait=false --ignore-not-found
-    for spec in $uids; do wait_pod_ready "${spec%%=*}" "${spec#*=}"; done
+    # Round-robin across the members (each member's pods stay highest
+    # ordinal first), so a --batch-size batch spreads over StatefulSets
+    # instead of taking several replicas of one.
+    while read -r sts class replicas stale; do
+      i=0
+      for pod in $stale; do echo "$i $pod $class $replicas"; i=$((i + 1)); done
+    done < "$WORKDIR/group.plan" | sort -s -n -k1,1 | cut -d' ' -f2- > "$WORKDIR/recreate.plan"
+    recreate_pods "$WORKDIR/recreate.plan"
   fi
-  # Health-gate the recreated pods, then converge the rest of each member
-  # (missing pods / scale-ups / up-to-date members).
+  # Converge the rest of each member (missing pods / scale-ups / up-to-date
+  # members); recreate_pods already gated the recreated pods.
   while read -r sts class replicas stale; do
-    for pod in $stale; do health_gate "$class" "$pod" "$replicas"; done
     verify_component "$sts" "$class" "$replicas" "$stale"
+    sts_clear_force "$sts"
     info "$sts: all $replicas replicas Ready and healthy on new revision"
   done < "$WORKDIR/group.plan"
 }
@@ -778,13 +938,12 @@ plan_restarts() {
   for class in $CLASS_ORDER; do
     while read -r sts c replicas; do
       [ "$c" = "$class" ] || continue
-      local stale mode="rolling" action g
-      # shellcheck disable=SC2086
-      matches_any "$sts" "$c" $RECREATE_GLOBS && mode="recreate"
-      [ "$c" = "zookeeper" ] && mode="rolling"
+      local stale mode action g
+      mode="$(restart_mode "$sts" "$c")"
       g="$(recreate_group_of "$sts" "$c")"
       [ -n "$g" ] && mode="recreate-together #$g"
-      stale="$(stale_pods "$sts" "$replicas")"
+      stale="$(pending_pods "$sts" "$replicas")"
+      [ "$mode" != rolling ] && [ "$BATCH_SIZE" -gt 0 ] && mode="$mode, batches of $BATCH_SIZE"
       # shellcheck disable=SC2086
       if matches_any "$sts" "$c" $FORCE_GLOBS; then action="$mode (forced, all $replicas)"
       elif [ -n "${stale// /}" ]; then action="$mode ($(echo $stale | wc -w | tr -d ' ') pod(s))"
@@ -1248,6 +1407,102 @@ EOF
 
   # 4. Resume from where each segment stopped.
   rollup_resume
+}
+
+# ---------------------------------------------------------------------------
+# Pinot cluster checks: lead controllers, ERROR segments
+# ---------------------------------------------------------------------------
+
+# Prints the controller pod (ordinal 0) of every pinot alias.
+pinot_controllers() {
+  discover_sts | awk '$2 == "pinot-controller" { print $1 "-0" }'
+}
+
+# Waits (LEADER_TIMEOUT, shared across aliases) until every partition of
+# leadControllerResource has a MASTER. While one is missing, servers refuse
+# to locate the lead controller for any table, so segment commits are not
+# sent and realtime ingestion stalls (seen for 15-26 min after the controller
+# roll). Warns and continues on timeout: it has always cleared on its own.
+wait_lead_controllers() {
+  local ctrl out enabled n total deadline
+  deadline=$(( $(date +%s) + LEADER_TIMEOUT ))
+  for ctrl in $(pinot_controllers); do
+    while :; do
+      enabled="" n="" total=""
+      if out="$(pinot_api "$ctrl" GET /leader/tables 2>/dev/null)"; then
+        read -r enabled n total <<EOF
+$(printf '%s' "$out" | jq -r '"\(.leadControllerResourceEnabled) \([(.leadControllerEntryMap // {})[] | select(.leadControllerId != null)] | length) \((.leadControllerEntryMap // {}) | length)"' 2>/dev/null)
+EOF
+      fi
+      if [ "$enabled" = "false" ]; then
+        info "$ctrl: lead controller resource disabled -- nothing to wait for"; break
+      elif [ -n "$total" ] && [ "$total" -gt 0 ] && [ "$n" = "$total" ]; then
+        info "$ctrl: all $total lead-controller partitions have a MASTER"; break
+      elif [ -n "$total" ]; then
+        info "$ctrl: $n of $total lead-controller partitions have a MASTER -- waiting (segment commits stall until all do)..."
+      else
+        info "$ctrl: cannot read /leader/tables yet, retrying..."
+      fi
+      if [ "$(date +%s)" -ge "$deadline" ]; then
+        warn "$ctrl: lead-controller partitions still incomplete after ${LEADER_TIMEOUT}s -- continuing; realtime segment commits stall until every partition has a MASTER (raise --leader-timeout to wait longer)"
+        break
+      fi
+      sleep 15
+    done
+  done
+}
+
+# Prints "<controller-pod> <table_TYPE> <n>" for every table with n > 0
+# segments that have an ERROR replica in the external view. Fails (after
+# printing what it could read) if a controller or table could not be read.
+error_segments() {
+  local ctrl t out failed=0
+  for ctrl in $(pinot_controllers); do
+    if ! out="$(pinot_api "$ctrl" GET /tables 2>/dev/null)"; then failed=1; continue; fi
+    for t in $(printf '%s' "$out" | jq -r '.tables[]?'); do
+      if ! pinot_api "$ctrl" GET "/tables/$t/externalview" 120 > "$WORKDIR/ev.json" 2>/dev/null; then
+        failed=1; continue
+      fi
+      jq -r --arg c "$ctrl" --arg t "$t" '
+        to_entries[] | select(.value != null)
+        | [.key, ([.value[] | select(any(.[]; . == "ERROR"))] | length)]
+        | select(.[1] > 0) | "\($c) \($t)_\(.[0]) \(.[1])"' "$WORKDIR/ev.json" || failed=1
+    done
+  done
+  return "$failed"
+}
+
+# After the server restarts: if any segment has an ERROR replica, reset the
+# ERROR segments of those tables once (errorSegmentsOnly), then wait up to
+# ERROR_SEGMENT_TIMEOUT for them to clear. A segment in ERROR stays there
+# until it is reset, even on a healthy restarted server. Never fails the
+# run: it warns with what is left.
+error_segment_gate() {
+  local out rc ctrl t n deadline
+  [ -n "$(pinot_controllers)" ] || return 0
+  log "Checking pinot tables for segments in ERROR state"
+  rc=0; out="$(error_segments)" || rc=$?
+  [ "$rc" -eq 0 ] || warn "could not read the external view of every pinot table -- the check below is partial"
+  if [ -z "$out" ]; then info "no segments in ERROR state"; return 0; fi
+  while read -r ctrl t n; do
+    info "$t: $n segment(s) in ERROR -- resetting them"
+    pinot_api "$ctrl" POST "/segments/$t/reset?errorSegmentsOnly=true" 600 >/dev/null 2>&1 \
+      || warn "$t: reset of ERROR segments failed"
+  done <<EOF
+$out
+EOF
+  deadline=$(( $(date +%s) + ERROR_SEGMENT_TIMEOUT ))
+  while :; do
+    rc=0; out="$(error_segments)" || rc=$?
+    if [ -z "$out" ] && [ "$rc" -eq 0 ]; then info "ERROR segments cleared"; return 0; fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      [ -z "$out" ] || warn "segments still in ERROR after reset + ${ERROR_SEGMENT_TIMEOUT}s:$(printf '%s' "$out" | awk '{ printf " %s(%s)", $2, $3 }') -- see the server logs for why they fail to load; reset again with: kubectl -n $NAMESPACE exec <controller> -- curl -X POST 'http://localhost:9000/segments/<table_TYPE>/reset?errorSegmentsOnly=true'"
+      [ "$rc" -eq 0 ] || warn "could not read the external view of every pinot table -- check '$0 status -n $NAMESPACE'"
+      return 0
+    fi
+    info "ERROR segments:$(printf '%s' "$out" | awk '{ printf " %s(%s)", $2, $3 }') -- waiting..."
+    sleep 30
+  done
 }
 
 # Runs `kubectl <verb> statefulset <metrics-transformer> <args...>`. The resource
@@ -1858,6 +2113,7 @@ cmd_upgrade() {
   # task types like KfMergeTask); the job retries until the controller is up.
   log "Phase 3a: control-plane restarts (zookeeper -> kafka -> pinot broker -> pinot controller)"
   plan_restarts
+  RESTART_PHASE=true
   # shellcheck disable=SC2086
   run_restart_classes $PRE_SETUP_CLASSES
 
@@ -1872,17 +2128,31 @@ cmd_upgrade() {
   if [ "$IS_INSTALL" = false ] && ! cmp -s "$WORKDIR/schemas.pre" "$WORKDIR/schemas.post"; then
     log "Pinot schema ConfigMaps changed -- forcing server restart"
     FORCE_GLOBS="$FORCE_GLOBS pinot-server-realtime pinot-server-offline"
+    # Persist the decision (see FORCE_ANNOTATION): a re-run after an
+    # interrupted restart no longer sees a schema diff.
+    local now s c r
+    now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    while read -r s c r; do
+      case "$c" in pinot-server-realtime|pinot-server-offline) sts_mark_force "$s" "$now" ;; esac
+    done < "$DISCOVERED"
   fi
 
-  log "Phase 3b: data-plane restarts (pinot servers -> minion)"
+  if [ "$IS_INSTALL" = false ]; then
+    log "Waiting for every lead-controller partition before restarting servers"
+    wait_lead_controllers
+  fi
+
+  log "Phase 3b: data-plane restarts (pinot offline servers -> realtime servers -> minion)"
   # shellcheck disable=SC2086
   run_restart_classes $POST_SETUP_CLASSES
+  [ "$IS_INSTALL" = false ] && error_segment_gate
 
   finish_archive_writer_watch
 
   log "Phase 4: verify"
   cmd_status || die "verification failed -- see stale components above"
   revert_strategies
+  RESTART_PHASE=false
 
   log "Upgrade complete."
 }
@@ -1899,7 +2169,7 @@ cmd_status() {
   printf '    %-28s %-22s %-9s %-7s %-6s %s\n' STATEFULSET CLASS REPLICAS READY STALE STRATEGY
   while read -r sts class replicas; do
     wait_sts_observed "$sts"
-    stale="$(stale_pods "$sts" "$replicas")"
+    stale="$(pending_pods "$sts" "$replicas")"
     ready="$(kubectl -n "$NAMESPACE" get sts "$sts" -o jsonpath='{.status.readyReplicas}' 2>/dev/null)"
     ready="${ready:-0}"
     strat="$(kubectl -n "$NAMESPACE" get sts "$sts" -o jsonpath='{.spec.updateStrategy.type}' 2>/dev/null)"
@@ -1937,6 +2207,23 @@ cmd_status() {
       fi
     done
   fi
+  # ERROR segments are a diagnostic of the standalone 'status' command only:
+  # upgrade (error_segment_gate already checked, and only warns) and rollback
+  # call cmd_status to verify rollout convergence, which they do not affect.
+  if [ "$COMMAND" = status ] && [ -n "$(pinot_controllers)" ]; then
+    log "Pinot segments in ERROR state"
+    local segs rc=0
+    segs="$(error_segments)" || rc=$?
+    if [ -n "$segs" ]; then
+      while read -r j jf jc; do warn "$jf: $jc segment(s) in ERROR (controller $j)"; done <<EOF
+$segs
+EOF
+      bad=$((bad + 1))
+    elif [ "$rc" -eq 0 ]; then
+      info "none"
+    fi
+    [ "$rc" -eq 0 ] || { warn "could not read the external view of every pinot table"; bad=$((bad + 1)); }
+  fi
   [ "$nstale" -eq 0 ] || { warn "$nstale stale pod(s) across $total StatefulSets -- run '$0 restart \"<sts-or-class-glob>\" -n $NAMESPACE' (e.g. restart \"pinot-*\") to converge"; return 1; }
   [ "$bad" -eq 0 ] || { warn "$bad component(s) not fully ready / failed jobs"; return 1; }
   info "all $total managed StatefulSets are up to date and fully ready"
@@ -1961,6 +2248,10 @@ cmd_restart() {
   acquire_lock
   # 'restart' implies the user wants a restart even if revisions are current.
   FORCE_GLOBS="$FORCE_GLOBS $pattern"
+  # An ad-hoc restart of a running cluster has no mixed-version window to
+  # shorten: everything rolls one pod at a time unless --recreate /
+  # --recreate-together asks otherwise.
+  DEFAULT_RECREATE_CLASSES=""
   # shellcheck disable=SC2086
   restart_from_list "$WORKDIR/sel.list" $CLASS_ORDER
 }
@@ -2057,7 +2348,7 @@ cmd_rollback() {
     FORCE_GLOBS="$FORCE_GLOBS pinot-server-realtime pinot-server-offline"
   fi
   # shellcheck disable=SC2086
-  run_restart_classes $POST_SETUP_CLASSES
+  run_restart_classes $ROLLBACK_POST_SETUP_CLASSES
   cmd_status
   revert_strategies
 }
