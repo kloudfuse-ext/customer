@@ -190,6 +190,10 @@ POST_SETUP_CLASSES="pinot-server-offline pinot-server-realtime pinot-minion"
 #   - everything else rolling by default (pinot broker / controller: all at
 #     once would take queries / the lead controller down); --recreate opts in
 ALWAYS_ROLLING_CLASSES="zookeeper kafka-controller"
+# kafka-broker: kfuse topics are not replicated and the ingester writes to
+# every partition, so any broker down already stalls ingestion -- rolling one
+# at a time only stretches that outage over N restarts. (Kafka itself is fine
+# with mixed broker versions: use --rolling kafka-broker when replicated.)
 DEFAULT_RECREATE_CLASSES="kafka-broker pinot-server-offline pinot-server-realtime pinot-minion"
 # Rollback goes the other way: realtime first, so the (rolled-back) realtime
 # servers stop writing new-version segments before offline ones roll back.
@@ -714,6 +718,82 @@ zk_quorum_check() { # <pod> <replicas>
 # kafka-metadata-quorum.sh runs in-pod; the controller listener is
 # SASL_PLAINTEXT (PLAIN) with credentials in the pod env, with a PLAINTEXT
 # fallback attempt for environments that disable SASL.
+# In-pod shell snippet (single-quoted bash -c scripts splice it in): sets
+# $args to the kafka CLI client options for the broker's CLIENT listener --
+# --command-config $cfg from the given file (GIVEN=yes, already copied to
+# $cfg), SASL_PLAINTEXT built from the bitnami env into $cfg, or none for
+# PLAINTEXT. The listener map comes from the env or, failing that, from
+# server.properties. Prints KFUSE_NEEDS_CONFIG and exits 0 when it can't
+# (TLS, or SASL without credentials in the env). Needs $cfg set first.
+KAFKA_CLIENT_ARGS_SH='
+    args=""
+    if [ "$GIVEN" = yes ]; then
+      args="--command-config $cfg"
+    else
+      # Older bitnami charts pass the listener map as env; the KRaft chart
+      # renders it into server.properties only.
+      map="$KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP"
+      [ -n "$map" ] || map="$(sed -n "s/^listener.security.protocol.map=//p" /opt/bitnami/kafka/config/server.properties 2>/dev/null | tail -1)"
+      case ",$map," in
+        *,CLIENT:PLAINTEXT,*) ;;
+        *,CLIENT:SASL_PLAINTEXT,*)
+          user="${KAFKA_CLIENT_USERS%%,*}"; pass="${KAFKA_CLIENT_PASSWORDS%%,*}"
+          [ -n "$user" ] || { echo KFUSE_NEEDS_CONFIG; exit 0; }
+          printf "security.protocol=SASL_PLAINTEXT\nsasl.mechanism=PLAIN\nsasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username=\"%s\" password=\"%s\";\n" "$user" "$pass" > "$cfg"
+          args="--command-config $cfg" ;;
+        *) echo KFUSE_NEEDS_CONFIG; exit 0 ;;
+      esac
+    fi
+'
+
+# After a broker restart (rolling pod, recreate batch): wait until the broker
+# answers on its client listener and no partition is without a leader.
+# Topics are unreplicated, so a partition has no leader exactly while its
+# broker is down; by the time health_gate runs, every broker outside the
+# current batch was already up, so "no unavailable partitions" means Kafka is
+# fully back before the next batch or the pinot phase. Pod readiness alone
+# (a TCP probe) does not show that. Falls back to pod readiness, with a
+# warning, when the client listener can't be reached with the pod env (TLS
+# without --kafka-command-config).
+kafka_broker_check() { # <pod>
+  local pod="$1" out n start tries=0
+  start=$(date +%s)
+  if [ -n "$KAFKA_COMMAND_CONFIG" ]; then
+    [ -f "$KAFKA_COMMAND_CONFIG" ] || die "--kafka-command-config file not found: $KAFKA_COMMAND_CONFIG"
+    kubectl -n "$NAMESPACE" exec -i -c kafka "$pod" -- bash -c 'cat > /tmp/kfuse-broker-check.properties' < "$KAFKA_COMMAND_CONFIG" >/dev/null 2>&1 \
+      || warn "$pod: cannot copy --kafka-command-config into the pod yet -- retrying with the pod env"
+  fi
+  while :; do
+    out="$(kubectl -n "$NAMESPACE" exec --request-timeout=120s -c kafka "$pod" -- \
+        env GIVEN="${KAFKA_COMMAND_CONFIG:+yes}" bash -c '
+      unset JMX_PORT
+      cfg=/tmp/kfuse-broker-check.properties
+      [ "$GIVEN" = yes ] && [ ! -f "$cfg" ] && GIVEN=""
+      '"$KAFKA_CLIENT_ARGS_SH"'
+      [ "$GIVEN" = yes ] || trap "rm -f $cfg" EXIT
+      u="$(kafka-topics.sh --bootstrap-server localhost:9092 $args --describe --unavailable-partitions 2>/dev/null)" \
+        || { echo KFUSE_UNREACHABLE; exit 0; }
+      echo "KFUSE_UNAVAILABLE $(printf "%s\n" "$u" | grep -c "Partition:")"' 2>/dev/null || true)"
+    if printf '%s\n' "$out" | grep -q KFUSE_NEEDS_CONFIG; then
+      warn "$pod: client listener needs TLS or credentials the script can't build -- relying on pod readiness only (pass --kafka-command-config to check partitions)"
+      return 0
+    fi
+    n="$(printf '%s\n' "$out" | sed -n 's/^KFUSE_UNAVAILABLE //p')"
+    if [ "$n" = 0 ]; then
+      info "$pod: broker answering, every partition has a leader ($(( $(date +%s) - start ))s)"
+      return 0
+    fi
+    tries=$((tries + 1))
+    if [ $((tries % 12)) -eq 1 ]; then
+      if [ -n "$n" ]; then info "$pod: $n partition(s) without a leader -- waiting..."
+      else info "$pod: broker not answering on its client listener yet -- waiting..."; fi
+    fi
+    [ $(( $(date +%s) - start )) -ge "$POD_TIMEOUT" ] \
+      && die "$pod: Kafka not fully available after ${POD_TIMEOUT}s (${n:-broker not answering}${n:+ partition(s) without a leader}) -- investigate before continuing (re-run resumes here)"
+    sleep 5
+  done
+}
+
 kafka_quorum_check() { # <pod>
   local pod="$1" out tries=0 max=$(( POD_TIMEOUT / 5 ))
   while :; do
@@ -723,7 +803,12 @@ kafka_quorum_check() { # <pod>
     # fall back to pod readiness with a warning instead of blocking every
     # upgrade on an unprobeable-but-healthy quorum.
     out="$(kubectl -n "$NAMESPACE" exec --request-timeout=120s "$pod" -- bash -c '
-      case "$KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP" in
+      # The pod sets JMX_PORT for the server; a CLI tool started with it
+      # tries to bind the same port and exits ("Port already in use").
+      unset JMX_PORT
+      map="$KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP"
+      [ -n "$map" ] || map="$(sed -n "s/^listener.security.protocol.map=//p" /opt/bitnami/kafka/config/server.properties 2>/dev/null | tail -1)"
+      case "$map" in
         *CONTROLLER:SSL*|*CONTROLLER:SASL_SSL*) echo KFUSE_TLS_CONTROLLER_LISTENER; exit 0 ;;
       esac
       cfg=/tmp/kfuse-quorum.properties
@@ -771,11 +856,12 @@ health_gate() { # <class> <pod> <replicas>
   case "$1" in
     zookeeper)              zk_quorum_check "$2" "$3" ;;
     kafka-controller)       kafka_quorum_check "$2" ;;
+    kafka-broker)           kafka_broker_check "$2" ;;
     pinot-controller)       pinot_health "$2" "9000/health" ;;
     pinot-broker)           pinot_health "$2" "8099/health" ;;
     pinot-server-realtime|pinot-server-offline)
                             pinot_health "$2" "8097/health/readiness" "$SERVER_HEALTH_TIMEOUT" ;;
-    *) : ;;  # kafka broker (URP gate: future work, doc 6.9) + minion rely on pod readiness
+    *) : ;;  # minion relies on pod readiness
   esac
 }
 
@@ -1711,20 +1797,7 @@ rollup_topic_reset() { # <target-revision>
     # The broker already holds JMX_PORT; kafka-configs.sh fails if it is set.
     unset JMX_PORT
     cfg=/tmp/kfuse-rollup-reset.properties
-    args=""
-    if [ "$GIVEN" = yes ]; then
-      args="--command-config $cfg"
-    else
-      case ",$KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP," in
-        *,CLIENT:PLAINTEXT,*) ;;
-        *,CLIENT:SASL_PLAINTEXT,*)
-          user="${KAFKA_CLIENT_USERS%%,*}"; pass="${KAFKA_CLIENT_PASSWORDS%%,*}"
-          [ -n "$user" ] || { echo KFUSE_RESET_NEEDS_CONFIG; exit 0; }
-          printf "security.protocol=SASL_PLAINTEXT\nsasl.mechanism=PLAIN\nsasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username=\"%s\" password=\"%s\";\n" "$user" "$pass" > "$cfg"
-          args="--command-config $cfg" ;;
-        *) echo KFUSE_RESET_NEEDS_CONFIG; exit 0 ;;
-      esac
-    fi
+    '"$KAFKA_CLIENT_ARGS_SH"'
     trap "rm -f $cfg" EXIT
     # Dynamic topic configs, one "  key=value sensitive=... synonyms=..." line each.
     # A failed describe must fail the call, not read as "nothing set".
@@ -1750,7 +1823,7 @@ rollup_topic_reset() { # <target-revision>
     rollup_topic_reset_manual
     die "cannot reset $LEGACY_ROLLUP_TOPIC -- rollback not started"
   }
-  if printf '%s\n' "$out" | grep -q KFUSE_RESET_NEEDS_CONFIG; then
+  if printf '%s\n' "$out" | grep -q KFUSE_NEEDS_CONFIG; then
     warn "$pod's client listener needs TLS or credentials the script can't build -- pass --kafka-command-config <client.properties>"
     rollup_topic_reset_manual
     die "cannot reset $LEGACY_ROLLUP_TOPIC -- rollback not started"
