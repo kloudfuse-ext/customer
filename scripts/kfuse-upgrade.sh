@@ -71,6 +71,15 @@
 #                                         deleted at once (or --batch-size at
 #                                         a time), then awaited
 #     pinot-broker, pinot-controller     rolling by default
+#   kafka-broker is recreated because kfuse topics are not replicated and the
+#   ingester writes to every partition: any broker down already stalls
+#   ingestion, so rolling one broker at a time only stretches the outage
+#   over N restarts instead of one. Kafka itself is fine with mixed broker
+#   versions -- use --rolling kafka-broker for a replicated deployment.
+#   Pinot servers recreated without --batch-size go down a whole tier at a
+#   time: queries on that tier are unavailable until its segments load, and
+#   realtime ingestion pauses for the realtime phase. The restart plan says
+#   "all N at once" for those.
 #   'restart' rolls everything by default.
 #   --rolling <glob>      Restart matching STS (name or class) one pod at a
 #                         time instead of recreating them (repeatable); wins
@@ -104,6 +113,10 @@
 #   --batch-size <N>      For every recreated STS: delete at most N pods at a
 #                         time, waiting for each batch to be Ready and
 #                         healthy before the next (default: all at once).
+#                         No availability guarantee: pods are taken highest
+#                         ordinal first, not by replica group, so with N >= 2
+#                         a batch can hold every replica of some segments
+#                         (or every replica of an unreplicated tier, N >= 1).
 #                         A --recreate-together batch takes pods round-robin
 #                         across its StatefulSets.
 #   --error-segment-timeout <sec>
@@ -331,6 +344,8 @@ set -- $POSITIONAL
 
 for _v in POD_TIMEOUT JOB_TIMEOUT SERVER_HEALTH_TIMEOUT BATCH_SIZE ERROR_SEGMENT_TIMEOUT LEADER_TIMEOUT; do
   case "${!_v}" in ''|*[!0-9]*) die "$_v must be a non-negative integer (got '${!_v}')" ;; esac
+  # Normalize to base 10: $(( )) reads a leading 0 as octal ("08" fails).
+  printf -v "$_v" '%d' "$((10#${!_v}))"
 done
 
 # ---------------------------------------------------------------------------
@@ -515,6 +530,16 @@ sts_force_before() { # <sts>
 sts_mark_force() { # <sts> <utc-timestamp>
   kubectl -n "$NAMESPACE" annotate sts "$1" --overwrite "$FORCE_ANNOTATION=$2" >/dev/null 2>&1 \
     || warn "$1: cannot record the forced restart ($FORCE_ANNOTATION) -- if this run is interrupted, finish it with: $0 restart $1 -n $NAMESPACE"
+}
+
+# Marks every pinot server StatefulSet in <list-file> ("sts class replicas")
+# with the current time (see FORCE_ANNOTATION).
+mark_force_servers() { # <list-file>
+  local now s c r
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  while read -r s c r; do
+    case "$c" in pinot-server-realtime|pinot-server-offline) sts_mark_force "$s" "$now" ;; esac
+  done < "$1"
 }
 
 sts_clear_force() { # <sts>
@@ -943,7 +968,10 @@ plan_restarts() {
       g="$(recreate_group_of "$sts" "$c")"
       [ -n "$g" ] && mode="recreate-together #$g"
       stale="$(pending_pods "$sts" "$replicas")"
-      [ "$mode" != rolling ] && [ "$BATCH_SIZE" -gt 0 ] && mode="$mode, batches of $BATCH_SIZE"
+      if [ "$mode" != rolling ]; then
+        if [ "$BATCH_SIZE" -gt 0 ] && [ "$BATCH_SIZE" -lt "$replicas" ]; then mode="$mode, batches of $BATCH_SIZE"
+        else mode="$mode, all at once"; fi
+      fi
       # shellcheck disable=SC2086
       if matches_any "$sts" "$c" $FORCE_GLOBS; then action="$mode (forced, all $replicas)"
       elif [ -n "${stale// /}" ]; then action="$mode ($(echo $stale | wc -w | tr -d ' ') pod(s))"
@@ -1436,6 +1464,8 @@ EOF
       fi
       if [ "$enabled" = "false" ]; then
         info "$ctrl: lead controller resource disabled -- nothing to wait for"; break
+      elif [ "$enabled" = "true" ] && [ "$total" = "0" ]; then
+        info "$ctrl: lead controller resource has no partitions -- nothing to wait for"; break
       elif [ -n "$total" ] && [ "$total" -gt 0 ] && [ "$n" = "$total" ]; then
         info "$ctrl: all $total lead-controller partitions have a MASTER"; break
       elif [ -n "$total" ]; then
@@ -1491,10 +1521,23 @@ error_segment_gate() {
   done <<EOF
 $out
 EOF
+  local partial=0
   deadline=$(( $(date +%s) + ERROR_SEGMENT_TIMEOUT ))
   while :; do
     rc=0; out="$(error_segments)" || rc=$?
     if [ -z "$out" ] && [ "$rc" -eq 0 ]; then info "ERROR segments cleared"; return 0; fi
+    # No ERROR among the tables that could be read, twice in a row: stop
+    # rather than wait out the timeout on a view that keeps timing out
+    # (e.g. a very large kf_metrics external view).
+    if [ -z "$out" ]; then
+      partial=$((partial + 1))
+      if [ "$partial" -ge 2 ]; then
+        warn "no ERROR segments in the tables that could be read, but some external views could not be read -- check '$0 status -n $NAMESPACE'"
+        return 0
+      fi
+    else
+      partial=0
+    fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
       [ -z "$out" ] || warn "segments still in ERROR after reset + ${ERROR_SEGMENT_TIMEOUT}s:$(printf '%s' "$out" | awk '{ printf " %s(%s)", $2, $3 }') -- see the server logs for why they fail to load; reset again with: kubectl -n $NAMESPACE exec <controller> -- curl -X POST 'http://localhost:9000/segments/<table_TYPE>/reset?errorSegmentsOnly=true'"
       [ "$rc" -eq 0 ] || warn "could not read the external view of every pinot table -- check '$0 status -n $NAMESPACE'"
@@ -2105,6 +2148,20 @@ cmd_upgrade() {
   discover_sts > "$WORKDIR/post-sts.list"
   assert_strategies "$WORKDIR/post-sts.list"
 
+  # The schema ConfigMaps change when helm applies, so decide (and persist)
+  # the forced server restart now: a run that dies anywhere after this point
+  # leaves the annotation for the re-run, whose pre-snapshot no longer shows
+  # a diff. Schema diff only means "force server restart" on an upgrade; on a
+  # fresh install the pre-snapshot is empty and the pods are already current.
+  local schema_force=false
+  snapshot_schemas "$WORKDIR/schemas.post"
+  if [ "$IS_INSTALL" = false ] && ! cmp -s "$WORKDIR/schemas.pre" "$WORKDIR/schemas.post"; then
+    log "Pinot schema ConfigMaps changed -- forcing server restart"
+    schema_force=true
+    FORCE_GLOBS="$FORCE_GLOBS pinot-server-realtime pinot-server-offline"
+    mark_force_servers "$WORKDIR/post-sts.list"
+  fi
+
   log "Phase 2a: waiting for infra jobs (pgdb, kafka topics)"
   wait_for_jobs "$INFRA_JOB_GLOBS"
 
@@ -2122,20 +2179,10 @@ cmd_upgrade() {
   log "Phase 2b: waiting for setup-pinot jobs (schemas/table configs land BEFORE data-plane restarts)"
   wait_for_jobs "$SETUP_JOB_GLOBS"
 
-  snapshot_schemas "$WORKDIR/schemas.post"
-  # Schema diff only means "force server restart" on an upgrade; on a fresh
-  # install the pre-snapshot is empty and the pods are already current.
-  if [ "$IS_INSTALL" = false ] && ! cmp -s "$WORKDIR/schemas.pre" "$WORKDIR/schemas.post"; then
-    log "Pinot schema ConfigMaps changed -- forcing server restart"
-    FORCE_GLOBS="$FORCE_GLOBS pinot-server-realtime pinot-server-offline"
-    # Persist the decision (see FORCE_ANNOTATION): a re-run after an
-    # interrupted restart no longer sees a schema diff.
-    local now s c r
-    now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    while read -r s c r; do
-      case "$c" in pinot-server-realtime|pinot-server-offline) sts_mark_force "$s" "$now" ;; esac
-    done < "$DISCOVERED"
-  fi
+  # No server has restarted yet in this run, so move the marker up to now:
+  # it then also covers scale-up pods created since helm, which may have
+  # opened consuming segments on the old schema before setup-pinot finished.
+  [ "$schema_force" = true ] && mark_force_servers "$DISCOVERED"
 
   if [ "$IS_INSTALL" = false ]; then
     log "Waiting for every lead-controller partition before restarting servers"
@@ -2347,8 +2394,12 @@ cmd_rollback() {
     log "Pinot schema ConfigMaps changed by rollback -- forcing server restart"
     FORCE_GLOBS="$FORCE_GLOBS pinot-server-realtime pinot-server-offline"
   fi
+  # Same checks as upgrade: the controllers were just restarted too.
+  log "Waiting for every lead-controller partition before restarting servers"
+  wait_lead_controllers
   # shellcheck disable=SC2086
   run_restart_classes $ROLLBACK_POST_SETUP_CLASSES
+  error_segment_gate
   cmd_status
   revert_strategies
 }
