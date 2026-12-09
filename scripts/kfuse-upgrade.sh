@@ -756,7 +756,7 @@ KAFKA_CLIENT_ARGS_SH='
 # warning, when the client listener can't be reached with the pod env (TLS
 # without --kafka-command-config).
 kafka_broker_check() { # <pod>
-  local pod="$1" out n start tries=0
+  local pod="$1" out n lasterr start tries=0
   start=$(date +%s)
   if [ -n "$KAFKA_COMMAND_CONFIG" ]; then
     [ -f "$KAFKA_COMMAND_CONFIG" ] || die "--kafka-command-config file not found: $KAFKA_COMMAND_CONFIG"
@@ -771,9 +771,15 @@ kafka_broker_check() { # <pod>
       [ "$GIVEN" = yes ] && [ ! -f "$cfg" ] && GIVEN=""
       '"$KAFKA_CLIENT_ARGS_SH"'
       [ "$GIVEN" = yes ] || trap "rm -f $cfg" EXIT
-      u="$(kafka-topics.sh --bootstrap-server localhost:9092 $args --describe --unavailable-partitions 2>/dev/null)" \
-        || { echo KFUSE_UNREACHABLE; exit 0; }
-      echo "KFUSE_UNAVAILABLE $(printf "%s\n" "$u" | grep -c "Partition:")"' 2>/dev/null || true)"
+      e=/tmp/kfuse-broker-check.err
+      if ! u="$(kafka-topics.sh --bootstrap-server localhost:9092 $args --describe --unavailable-partitions 2>"$e")"; then
+        # Last error line for the waiting message (Java stack traces are long).
+        m="$(grep -E "Exception|ERROR|Error" "$e" | tail -1)"
+        [ -n "$m" ] || m="$(grep -v "^[[:space:]]*$" "$e" | tail -1)"
+        rm -f "$e"; echo "KFUSE_UNREACHABLE $m" | cut -c1-240; exit 0
+      fi
+      rm -f "$e"
+      echo "KFUSE_UNAVAILABLE $(printf "%s\n" "$u" | grep -c "Partition:")"' 2>&1 || true)"
     if printf '%s\n' "$out" | grep -q KFUSE_NEEDS_CONFIG; then
       warn "$pod: client listener needs TLS or credentials the script can't build -- relying on pod readiness only (pass --kafka-command-config to check partitions)"
       return 0
@@ -783,13 +789,23 @@ kafka_broker_check() { # <pod>
       info "$pod: broker answering, every partition has a leader ($(( $(date +%s) - start ))s)"
       return 0
     fi
+    # Why it isn't answering: the tool's last error line, or kubectl's own
+    # error when the exec itself failed (pod not running yet).
+    lasterr=""
+    if [ -z "$n" ]; then
+      if printf '%s\n' "$out" | grep -q '^KFUSE_UNREACHABLE'; then
+        lasterr="$(printf '%s\n' "$out" | sed -n 's/^KFUSE_UNREACHABLE *//p' | tail -1)"
+      else
+        lasterr="$(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -1 | cut -c1-240)"
+      fi
+    fi
     tries=$((tries + 1))
     if [ $((tries % 12)) -eq 1 ]; then
       if [ -n "$n" ]; then info "$pod: $n partition(s) without a leader -- waiting..."
-      else info "$pod: broker not answering on its client listener yet -- waiting..."; fi
+      else info "$pod: broker not answering on its client listener yet${lasterr:+ (last error: $lasterr)} -- waiting..."; fi
     fi
     [ $(( $(date +%s) - start )) -ge "$POD_TIMEOUT" ] \
-      && die "$pod: Kafka not fully available after ${POD_TIMEOUT}s (${n:-broker not answering}${n:+ partition(s) without a leader}) -- investigate before continuing (re-run resumes here)"
+      && die "$pod: Kafka not fully available after ${POD_TIMEOUT}s (${n:-broker not answering}${n:+ partition(s) without a leader}${lasterr:+; last error: $lasterr}) -- investigate before continuing (re-run resumes here)"
     sleep 5
   done
 }
