@@ -131,9 +131,12 @@
 #   --skip-rollup-flush   Skip the pre-upgrade metrics-transformer scale-down
 #                         and kf_metrics_rollup flush
 #   --kafka-command-config <client.properties>
-#                         (rollback) Kafka client config for resetting
-#                         kf_metrics_rollup_topic, e.g. for a TLS listener;
-#                         copied into the broker pod for the call
+#                         Kafka client config for a TLS (or otherwise
+#                         non-default) client listener, copied into the
+#                         broker pod for each call. Used by the broker
+#                         readiness check after each broker restart (without
+#                         it, that check falls back to pod readiness) and by
+#                         'rollback' to reset kf_metrics_rollup_topic
 #   --skip-rollup-topic-reset
 #                         (rollback) Don't delete the drain overrides on
 #                         kf_metrics_rollup_topic when rolling back below 4.4.0
