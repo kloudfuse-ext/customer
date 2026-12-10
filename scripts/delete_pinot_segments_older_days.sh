@@ -8,6 +8,7 @@ DAYS_OLD=15
 DRY_RUN=false
 SEGMENT_FILE=""
 USE_METADATA=false
+BATCH_SIZE=10000   # max segments per bulk-delete curl (keeps -d under ARG_MAX)
 
 while :; do
   case "$1" in
@@ -39,36 +40,44 @@ fi
 
 OLD_SEGMENTS_FILE="${TABLE}.old_segments.txt"
 
-# Delete every segment listed (one per line) in the given file.
-# There is a pinot bulk API that can delete multiple segments in one request,
-# but it's not tested yet, so we use the per-segment delete for now. ref -
+# Build an executable .sh file of bulk-delete curls for every segment listed
+# (one per line) in the given file. The pinot bulk API deletes many segments in
+# one request: POST /segments/{table}_REALTIME/delete with a JSON array body. ref -
 # https://github.com/apache/pinot/blob/master/pinot-controller/src/main/java/org/apache/pinot/controller/api/resources/PinotSegmentRestletResource.java#L622
-delete_segments() {
+# Segments are chunked BATCH_SIZE per curl so no single -d argument exceeds
+# ARG_MAX; a list over BATCH_SIZE yields several curl commands in the one file.
+build_bulk_script() {
   local list_file="$1"
-  for seg in $(cat "$list_file"); do
-    echo "Deleting: $seg"
-    body=$(curl -s -w $'\n%{http_code}' -X DELETE "http://${CONTROLLER}/segments/${TABLE}_REALTIME/${seg}")
-    curl_rc=$?
-    code="${body##*$'\n'}"    # last line: HTTP status code
-    body="${body%$'\n'*}"     # everything before it: response body
-    echo "Response: $body (HTTP $code)"
+  local out_sh="$2"
+  local total start end batch_num
+  total=$(wc -l < "$list_file" | tr -d ' ')
 
-    # Host not reachable (connection refused, DNS, timeout, ...) -> curl exits
-    # non-zero and returns no HTTP code. Bail out entirely in that case.
-    if [ "$curl_rc" -ne 0 ] || [ -z "$code" ]; then
-      echo "Error: controller ${CONTROLLER} not reachable (curl exit $curl_rc) while deleting $seg. Stopping."
-      exit 1
-    fi
-    # Host reachable but this segment wasn't deleted (non-2xx). Warn and keep
-    # going so one bad segment doesn't block the rest.
-    if [ "$code" -lt 200 ] 2>/dev/null || [ "$code" -ge 300 ] 2>/dev/null; then
-      echo "Warning: delete of $seg returned HTTP $code. Skipping to next segment."
-      echo ""
-      continue
-    fi
-    echo "Successfully deleted: $seg"
-    echo ""
+  {
+    printf '#!/bin/bash\n'
+    printf '# Auto-generated bulk delete for %s_REALTIME\n' "$TABLE"
+    printf '# %s segment(s), batched %s per curl\n' "$total" "$BATCH_SIZE"
+    printf 'set -x\n\n'
+  } > "$out_sh"
+
+  batch_num=0
+  start=1
+  while [ "$start" -le "$total" ]; do
+    batch_num=$((batch_num + 1))
+    end=$((start + BATCH_SIZE - 1))
+    [ "$end" -gt "$total" ] && end=$total
+    {
+      printf '# batch %d: segments %d-%d\n' "$batch_num" "$start" "$end"
+      printf 'curl -s -X POST "http://%s/segments/%s_REALTIME/delete" \\\n' "$CONTROLLER" "$TABLE"
+      printf '  -H "Content-Type: application/json" \\\n'
+      printf "  -d '"
+      sed -n "${start},${end}p" "$list_file" | jq -R . | jq -sc . | tr -d '\n'
+      printf "'\n\n"
+    } >> "$out_sh"
+    start=$((end + 1))
   done
+
+  chmod +x "$out_sh"
+  echo "Wrote ${batch_num} bulk-delete curl(s) for ${total} segment(s) to: $out_sh"
 }
 
 # --- MODE: File provided — skip fetching, go straight to deletion ---
@@ -80,12 +89,14 @@ if [ -n "$SEGMENT_FILE" ]; then
 
   echo "Reading segments from file: $SEGMENT_FILE"
   echo "Total segments to delete: $(wc -l < "$SEGMENT_FILE")"
-  cat "$SEGMENT_FILE"
 
-  echo -n "Press enter to proceed with deletion or ^C to cancel: "
+  BULK_SCRIPT="${SEGMENT_FILE%.txt}.bulk_delete.sh"
+  build_bulk_script "$SEGMENT_FILE" "$BULK_SCRIPT"
+
+  echo -n "Press enter to run the bulk delete or ^C to cancel: "
   read ans
 
-  delete_segments "$SEGMENT_FILE"
+  bash "$BULK_SCRIPT"
 
   echo "Done."
   exit 0
@@ -139,21 +150,25 @@ else
 fi
 
 echo "Segments older than ${DAYS_OLD} days: $(wc -l < "$OLD_SEGMENTS_FILE")"
-cat "$OLD_SEGMENTS_FILE"
+
+# Build the bulk-delete script from the filtered list.
+BULK_SCRIPT="${TABLE}.bulk_delete.sh"
+build_bulk_script "$OLD_SEGMENTS_FILE" "$BULK_SCRIPT"
 
 # --- DRY RUN: stop here ---
 if [ "$DRY_RUN" = true ]; then
   echo ""
   echo "Dry-run mode: no segments deleted."
   echo "Segment list saved to: $OLD_SEGMENTS_FILE"
-  echo "To delete, re-run with: $0 -t $TABLE -f $OLD_SEGMENTS_FILE"
+  echo "Bulk-delete script generated (not run): $BULK_SCRIPT"
+  echo "To delete, run: bash $BULK_SCRIPT"
   exit 0
 fi
 
 # --- LIVE RUN: delete ---
-echo -n "Press enter to proceed with deletion or ^C to cancel: "
+echo -n "Press enter to run the bulk delete or ^C to cancel: "
 read ans
 
-delete_segments "$OLD_SEGMENTS_FILE"
+bash "$BULK_SCRIPT"
 
 echo "Done."
