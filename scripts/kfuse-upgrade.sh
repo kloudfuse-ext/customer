@@ -59,6 +59,25 @@
 # pod env; for TLS pass --kafka-command-config. --skip-rollup-topic-reset
 # skips it (only if you have reset the topic yourself).
 #
+# Rollback check: pinot 4.4.1 can keep a table's IdealState in chunk
+# resources (<table>_REALTIME__<n>, <table>_OFFLINE__<n>) and its segment
+# metadata in buckets
+# (PROPERTYSTORE/SEGMENTS_BUCKETED); a < 4.4.1 pinot reads neither, and its
+# controllers, servers and brokers lose track of those segments. So
+# 'rollback' from >= 4.4.1 to a revision whose chart is < 4.4.1 (or of
+# unknown version) first reads ZooKeeper through each pinot controller's
+# /zk API, BEFORE anything else, and stops with nothing rolled back while an
+# IdealState, ExternalView, participant CurrentState or pending message
+# names a chunk, or a SEGMENTS_BUCKETED record is 'mixed', 'bucketed', or
+# has a missing or unknown state ('flat' and 'deleted' pass). It fails
+# closed: a read that fails or does not return the JSON expected stops it
+# too. Move the tables back to the legacy layout first (the migrate API
+# with direction=toLegacy, or CollapseSegmentChunks offline, plus
+# CleanupFlatSegmentMetadata; see docs/segment-chunks-design.md and
+# docs/segment-metadata-buckets-design.md in the pinot repo).
+# --skip-segment-layout-check skips it. 'upgrade' from >= 4.4.1 to a
+# < 4.4.1 chart (only 'local' gets past the downgrade guard) checks the same.
+#
 # Options:
 #   -n <namespace>        Kubernetes namespace (default: kfuse)
 #   -r <release>          Helm release name (default: kfuse)
@@ -137,6 +156,11 @@
 #   --skip-rollup-topic-reset
 #                         (rollback) Don't delete the drain overrides on
 #                         kf_metrics_rollup_topic when rolling back below 4.4.0
+#   --skip-segment-layout-check
+#                         (rollback) Don't check ZooKeeper for pinot chunk
+#                         resources and mixed/bucketed segment metadata
+#                         records when rolling back below 4.4.1. Unsafe: a
+#                         < 4.4.1 pinot cannot see the segments they hold
 #   --dry-run             (upgrade) render with --dry-run=server and diff
 #                         against the live release manifest; no changes made
 #
@@ -228,6 +252,7 @@ ASSUME_YES=false
 DRY_RUN=false
 SKIP_ROLLUP_FLUSH=false
 SKIP_ROLLUP_TOPIC_RESET=false
+SKIP_SEGMENT_LAYOUT_CHECK=false
 KAFKA_COMMAND_CONFIG=""
 
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/kfuse-upgrade.XXXXXX")"
@@ -337,6 +362,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=true; shift ;;
     --skip-rollup-flush) SKIP_ROLLUP_FLUSH=true; shift ;;
     --skip-rollup-topic-reset) SKIP_ROLLUP_TOPIC_RESET=true; shift ;;
+    --skip-segment-layout-check) SKIP_SEGMENT_LAYOUT_CHECK=true; shift ;;
     --kafka-command-config) KAFKA_COMMAND_CONFIG="$2"; shift 2 ;;
     -h|--help) usage 0 ;;
     -*) die "unknown option: $1" ;;
@@ -1878,6 +1904,284 @@ post_helm_transformer_check() {
 }
 
 # ---------------------------------------------------------------------------
+# Rollback: refuse while ZooKeeper holds the 4.4.1 pinot segment layout
+# ---------------------------------------------------------------------------
+# Pinot 4.4.1 can split a table's IdealState into chunk resources
+# <tableNameWithType>__<n> (n from 1000; the table name ends in _REALTIME or
+# _OFFLINE, so a raw table name like kf_logs__123 gives kf_logs__123_REALTIME,
+# not a chunk), named in IDEALSTATES, EXTERNALVIEW,
+# every participant's CURRENTSTATES and pending MESSAGES, and keeps a
+# per-table segment metadata record under PROPERTYSTORE/SEGMENTS_BUCKETED
+# (field segmentMetadata.state: flat, mixed, bucketed, deleted). A < 4.4.1
+# pinot reads neither. A flat or deleted record has no segment metadata in
+# buckets (a deleted one is a tombstone, never removed online), so an old
+# image loses nothing by ignoring it; mixed and bucketed records, and any
+# state this script does not know or a record without one, block.
+SEGMENT_LAYOUT_VERSION="4.4.1"
+SEGMENT_CHUNK_RE='_(REALTIME|OFFLINE)__[0-9]+$'
+ZK_BATCH=100              # znode reads per 'kubectl exec'
+ZK_READ_TIMEOUT=30        # seconds per znode read
+ZK_LS_SCHEMA='type == "array" and all(.[]; type == "string")'
+
+# True if going from <from> to <to> leaves SEGMENT_LAYOUT_VERSION: <from> at
+# or above it, <to> below it or unknown (empty).
+segment_layout_crosses() { # <from-version> <to-version|"">
+  [ -n "$1" ] || return 1
+  version_lt "$1" "$SEGMENT_LAYOUT_VERSION" && return 1
+  [ -z "$2" ] || version_lt "$2" "$SEGMENT_LAYOUT_VERSION"
+}
+
+# Chart version of a helm revision of the release (empty if not listed).
+revision_version() { # <helm-revision>
+  local chart
+  chart="$(helm history "$RELEASE" -n "$NAMESPACE" -o json 2>/dev/null \
+    | jq -r --arg r "$1" '.[] | select((.revision | tostring) == $r) | .chart // empty')" || return 1
+  printf '%s\n' "${chart#kfuse-}"
+}
+
+segment_layout_runbook() {
+  warn "move every table back to the legacy layout, then re-run. The steps are in the pinot repo:"
+  warn "  docs/segment-chunks-design.md, 'Upgrade and rollback' (Rolling back online / offline), and"
+  warn "  docs/segment-metadata-buckets-design.md, 'Gate, upgrade and downgrade':"
+  warn "  online:  per chunked table, POST /tables/<table>/segmentLayout/migrate?direction=toLegacy until"
+  warn "           GET /tables/<table>/segmentLayout lists only the table's own resource"
+  warn "  offline: pinot-admin CollapseSegmentChunks -zkAddress <zk> -clusterName <cluster>"
+  warn "  then:    pinot-admin CleanupFlatSegmentMetadata for SEGMENTS_BUCKETED records left mixed or bucketed"
+  warn "  An ExternalView, CurrentState or message of a chunk whose IdealState is gone: its servers are still"
+  warn "  dropping it -- wait and re-run (on a server that is down, start it on the current image first)."
+}
+
+# Reads znodes through the controller's /zk API, ZK_BATCH per 'kubectl exec'
+# (curl inside the controller pod, like pinot_api). <requests> holds one API
+# path per line (/zk/ls?path=<url-encoded>). For request i (from 1) it
+# writes <dir>/<i>.body, <i>.code (HTTP status) and <i>.rc (curl exit). A
+# failed read ends its batch: later requests get no .rc, which
+# zk_response reports. Fails, with the reason on stderr, if a batch's
+# output is cut short.
+zk_batch() { # <controller-pod> <requests> <dir>
+  local pod="$1" reqs="$2" dir="$3" total base=0 n
+  total="$(wc -l < "$reqs" | tr -d ' ')"
+  mkdir -p "$dir"
+  while [ "$base" -lt "$total" ]; do
+    n=$((total - base)); [ "$n" -le "$ZK_BATCH" ] || n="$ZK_BATCH"
+    [ "$total" -le "$ZK_BATCH" ] || info "$pod: reading znodes $((base + 1))-$((base + n)) of $total"
+    sed -n "$((base + 1)),$((base + n))p" "$reqs" > "$dir/batch.req"
+    # shellcheck disable=SC2016
+    kubectl -n "$NAMESPACE" exec -i --request-timeout="$((n * ZK_READ_TIMEOUT + 30))s" "$pod" -- \
+        env T="$ZK_READ_TIMEOUT" sh -c '
+      n=0
+      while IFS= read -r req; do
+        n=$((n + 1))
+        echo "KFUSE_ZK_REQ $n"
+        curl -s --max-time "$T" -w "\nKFUSE_ZK_HTTP %{http_code}\n" "http://localhost:9000$req"
+        rc=$?
+        printf "\nKFUSE_ZK_RC %s\n" "$rc"
+        [ "$rc" -eq 0 ] || break
+      done
+      echo "KFUSE_ZK_DONE $n"' < "$dir/batch.req" > "$dir/batch.out" 2>"$dir/batch.err" || {
+      echo "kubectl exec failed: $(tail -1 "$dir/batch.err" 2>/dev/null)" >&2
+      return 1
+    }
+    # Split into per-request files. The body is every line between the
+    # request marker and its HTTP marker; curl's -w adds the newline before
+    # that marker, so an empty body is a single empty line.
+    awk -v base="$base" -v dir="$dir" '
+      /^KFUSE_ZK_REQ [0-9]+$/ { if (f != "") close(f); i = base + $2; f = dir "/" i ".body"; printf "" > f; inb = 1; next }
+      /^KFUSE_ZK_HTTP [0-9]+$/ && inb { close(f); f = ""; inb = 0; print $2 > (dir "/" i ".code"); close(dir "/" i ".code"); next }
+      /^KFUSE_ZK_RC [0-9]+$/ && i { if (f != "") { close(f); f = "" }; inb = 0; print $2 > (dir "/" i ".rc"); close(dir "/" i ".rc"); next }
+      /^KFUSE_ZK_DONE [0-9]+$/ { done = 1; next }
+      inb { print > f }
+      END { exit done ? 0 : 1 }' "$dir/batch.out" || {
+      echo "output cut short (no end marker after $(grep -c '^KFUSE_ZK_RC ' "$dir/batch.out") read(s))" >&2
+      return 1
+    }
+    base=$((base + n))
+  done
+}
+
+# Checks response <i> of a zk_batch: an HTTP 200 whose body is exactly one
+# JSON value passing the jq test <schema>; prints the jq filter <extract> of
+# it. With gone_ok, the controller's explicit "does not exist"/"not found"
+# 404 for the znode prints nothing. Anything else (a curl error or timeout,
+# any other status, an empty, truncated or non-JSON body) fails, with the
+# reason on stderr.
+zk_response() { # <dir> <i> <znode> <schema> <extract> [gone_ok]
+  local dir="$1" i="$2" what="$3" code="" rc="" snippet
+  [ -f "$dir/$i.rc" ] && rc="$(cat "$dir/$i.rc")"
+  [ -f "$dir/$i.code" ] && code="$(cat "$dir/$i.code")"
+  snippet="$(head -c 200 "$dir/$i.body" 2>/dev/null | tr -d '\n' || true)"
+  if [ -z "$rc" ]; then
+    echo "$what: not read (an earlier read in its batch failed)" >&2; return 1
+  elif [ "$rc" != 0 ]; then
+    echo "$what: curl exit $rc$([ "$rc" = 28 ] && echo ' (timed out)')" >&2; return 1
+  fi
+  case "$code" in
+    200) ;;
+    404)
+      if [ "${6:-}" = gone_ok ] \
+         && jq -se 'length == 1 and (.[0] | type == "object" and .code == 404
+                    and (.error | type == "string" and test("does not exist|not found")))' \
+              "$dir/$i.body" >/dev/null 2>&1; then
+        return 0
+      fi
+      echo "$what: HTTP 404: $snippet" >&2; return 1 ;;
+    *) echo "$what: HTTP ${code:-none}: $snippet" >&2; return 1 ;;
+  esac
+  # -s: an empty body is [] (length 0), not a pass; truncated JSON fails to parse.
+  if ! jq -se "length == 1 and (.[0] | $4)" "$dir/$i.body" >/dev/null 2>&1; then
+    echo "$what: not the JSON expected: ${snippet:-<empty body>}" >&2; return 1
+  fi
+  jq -r "$5" "$dir/$i.body"
+}
+
+# Turns raw znode paths (stdin, one per line) into /zk/<endpoint> requests.
+zk_requests() { # <endpoint: ls|get|getChildren>
+  jq -Rr --arg e "$1" '"/zk/\($e)?path=" + (. | @uri)'
+}
+
+# Reads one pinot cluster's ZooKeeper through <controller-pod> and appends
+# "<pod> <kind> <where> <name>" to <found-file> for every chunk resource
+# named in IDEALSTATES / EXTERNALVIEW (where "-"), an instance's
+# CURRENTSTATES / MESSAGES (where = instance), and every SEGMENTS_BUCKETED
+# record whose state is mixed, bucketed, unknown or missing (where = its
+# state; flat and deleted pass). Fails, with the reason
+# on stderr, unless every read succeeded and parsed as expected; a 404 is
+# accepted only below an instance (dropped since it was listed, or a session
+# ended), for a bucketed record, and for SEGMENTS_BUCKETED itself (no
+# record).
+segment_layout_scan() ( # <controller-pod> <found-file>
+  set -euo pipefail
+  pod="$1"; found="$2"; dir="$WORKDIR/seglayout.$pod"
+  rm -rf "$dir"; mkdir -p "$dir"
+  out="$(pinot_api "$pod" GET /cluster/info 2>/dev/null)" \
+    || { echo "cannot read /cluster/info" >&2; exit 1; }
+  c="$(printf '%s' "$out" | jq -er '.clusterName | select(type == "string" and test("^[A-Za-z0-9_.-]+$"))' 2>/dev/null)" \
+    || { echo "/cluster/info has no valid clusterName: $(printf '%s' "$out" | head -c 200)" >&2; exit 1; }
+  chunks() { { grep -E "$SEGMENT_CHUNK_RE" || true; } | awk -v p="$pod" -v k="$1" -v w="$2" 'NF { print p, k, w, $0 }' >> "$found"; }
+
+  info "$pod: cluster $c: listing IDEALSTATES, EXTERNALVIEW, INSTANCES, PROPERTYSTORE/SEGMENTS_BUCKETED"
+  printf '/%s/%s\n' "$c" IDEALSTATES "$c" EXTERNALVIEW "$c" INSTANCES "$c" PROPERTYSTORE/SEGMENTS_BUCKETED \
+    | zk_requests ls > "$dir/a.req"
+  zk_batch "$pod" "$dir/a.req" "$dir/a" || exit 1
+  names="$(zk_response "$dir/a" 1 "/$c/IDEALSTATES" "$ZK_LS_SCHEMA" '.[]')" || exit 1
+  printf '%s\n' "$names" | chunks IDEALSTATE -
+  names="$(zk_response "$dir/a" 2 "/$c/EXTERNALVIEW" "$ZK_LS_SCHEMA" '.[]')" || exit 1
+  printf '%s\n' "$names" | chunks EXTERNALVIEW -
+  instances="$(zk_response "$dir/a" 3 "/$c/INSTANCES" "$ZK_LS_SCHEMA" '.[]')" || exit 1
+  [ -n "$instances" ] || { echo "/$c/INSTANCES lists no instance" >&2; exit 1; }
+  tables="$(zk_response "$dir/a" 4 "/$c/PROPERTYSTORE/SEGMENTS_BUCKETED" "$ZK_LS_SCHEMA" '.[]' gone_ok)" || exit 1
+
+  # Batch b: per instance its CURRENTSTATES sessions and its MESSAGES (the
+  # records, for RESOURCE_NAME); per bucketed table its record. meta.b
+  # says what request i is.
+  : > "$dir/b.paths"; : > "$dir/b.meta"
+  for i in $instances; do
+    printf 'ls /%s/INSTANCES/%s/CURRENTSTATES\n' "$c" "$i" >> "$dir/b.paths"; echo "sessions $i" >> "$dir/b.meta"
+    printf 'getChildren /%s/INSTANCES/%s/MESSAGES\n' "$c" "$i" >> "$dir/b.paths"; echo "messages $i" >> "$dir/b.meta"
+  done
+  for t in $tables; do
+    printf 'get /%s/PROPERTYSTORE/SEGMENTS_BUCKETED/%s\n' "$c" "$t" >> "$dir/b.paths"; echo "record $t" >> "$dir/b.meta"
+  done
+  jq -Rr 'capture("^(?<e>[^ ]+) (?<p>.*)$") | "/zk/\(.e)?path=" + (.p | @uri)' "$dir/b.paths" > "$dir/b.req"
+  info "$pod: $(echo "$instances" | wc -l | tr -d ' ') instance(s): reading their CURRENTSTATES and MESSAGES; $(echo "$tables" | grep -c . || true) SEGMENTS_BUCKETED record(s)"
+  zk_batch "$pod" "$dir/b.req" "$dir/b" || exit 1
+  : > "$dir/c.paths"
+  n=0
+  while read -r kind x; do
+    n=$((n + 1))
+    case "$kind" in
+      sessions)
+        sessions="$(zk_response "$dir/b" "$n" "/$c/INSTANCES/$x/CURRENTSTATES" "$ZK_LS_SCHEMA" '.[]' gone_ok)" || exit 1
+        for s in $sessions; do
+          printf '/%s/INSTANCES/%s/CURRENTSTATES/%s\n' "$c" "$x" "$s" >> "$dir/c.paths"
+        done ;;
+      messages)
+        names="$(zk_response "$dir/b" "$n" "/$c/INSTANCES/$x/MESSAGES" \
+          'type == "array" and all(.[]; type == "object" and ((.simpleFields // {}) | type == "object"))' \
+          '.[] | ((.simpleFields // {}).RESOURCE_NAME // .RESOURCE_NAME // empty) | tostring' gone_ok)" || exit 1
+        printf '%s\n' "$names" | chunks MESSAGE "$x" ;;
+      record)
+        # flat and deleted (a tombstone) hold no metadata in buckets. mixed,
+        # bucketed, a state this script does not know, and a record without
+        # one block. Empty: the record is gone (404).
+        state="$(zk_response "$dir/b" "$n" "/$c/PROPERTYSTORE/SEGMENTS_BUCKETED/$x" \
+          'type == "object" and (.simpleFields | type == "object")' \
+          '.simpleFields["segmentMetadata.state"] | if . == null then "missing" elif type == "string" and test("^[a-z]+$") then . else "unknown" end' gone_ok)" || exit 1
+        case "$state" in
+          ''|flat|deleted) ;;
+          *) echo "$pod SEGMENTS_BUCKETED $state $x" >> "$found" ;;
+        esac ;;
+    esac
+  done < "$dir/b.meta"
+
+  if [ -s "$dir/c.paths" ]; then
+    info "$pod: reading $(wc -l < "$dir/c.paths" | tr -d ' ') CURRENTSTATES session(s)"
+    zk_requests ls < "$dir/c.paths" > "$dir/c.req"
+    zk_batch "$pod" "$dir/c.req" "$dir/c" || exit 1
+    n=0
+    while read -r p; do
+      n=$((n + 1))
+      names="$(zk_response "$dir/c" "$n" "$p" "$ZK_LS_SCHEMA" '.[]' gone_ok)" || exit 1
+      x="${p#/"$c"/INSTANCES/}"; x="${x%%/*}"
+      printf '%s\n' "$names" | chunks CURRENTSTATE "$x"
+    done < "$dir/c.paths"
+  fi
+)
+
+# Before a rollback (or a downgrade) from >= SEGMENT_LAYOUT_VERSION to below
+# it, or to a version it cannot tell: reads ZooKeeper through every pinot
+# controller of the release and dies -- before anything is rolled back --
+# while a chunk resource or a mixed/bucketed (or unknown-state)
+# SEGMENTS_BUCKETED record is left, and
+# when it cannot complete the check: only a full, clean read passes.
+segment_layout_check() { # <from-version> <to-version|""> <to-label>
+  local from="$1" to="$2" label="${3:-unknown version}" ctrls ctrl rc kind n ex what
+  [ -n "$from" ] || return 0
+  sort -V </dev/null >/dev/null 2>&1 \
+    || die "sort -V unavailable; cannot tell whether $from -> $label crosses $SEGMENT_LAYOUT_VERSION (use --skip-segment-layout-check to proceed without the segment layout check)"
+  segment_layout_crosses "$from" "$to" || return 0
+  log "Phase 0: $from -> $label crosses $SEGMENT_LAYOUT_VERSION -- check ZooKeeper for pinot chunk resources and bucketed segment metadata first"
+  if [ "$SKIP_SEGMENT_LAYOUT_CHECK" = true ]; then
+    warn "SKIPPED (--skip-segment-layout-check): if any table still has chunk resources or mixed/bucketed segment metadata, the < $SEGMENT_LAYOUT_VERSION pinot controllers, servers and brokers will not see those segments"
+    return 0
+  fi
+  local unchecked="the segment layout check could not be completed -- rollback not started. Fix the cause and re-run, or pass --skip-segment-layout-check if you have verified the layout yourself (see docs/segment-chunks-design.md, 'Before any rollback: check for chunks', in the pinot repo)"
+  discover_sts > "$WORKDIR/seglayout-sts.list" || die "cannot list the StatefulSets: $unchecked"
+  ctrls="$(awk '$2 == "pinot-controller" { print $1 "-0" }' "$WORKDIR/seglayout-sts.list")"
+  [ -n "$ctrls" ] || die "no pinot controller StatefulSet found for release '$RELEASE': $unchecked"
+  : > "$WORKDIR/seglayout.found"
+  for ctrl in $ctrls; do
+    rc=0
+    segment_layout_scan "$ctrl" "$WORKDIR/seglayout.found" 2>"$WORKDIR/seglayout.err" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      warn "$ctrl: $(tail -1 "$WORKDIR/seglayout.err" 2>/dev/null)"
+      die "$unchecked"
+    fi
+  done
+  if [ ! -s "$WORKDIR/seglayout.found" ]; then
+    info "no chunk resources and no mixed/bucketed segment metadata ($(echo "$ctrls" | wc -l | tr -d ' ') pinot cluster(s)) -- safe to roll back below $SEGMENT_LAYOUT_VERSION"
+    return 0
+  fi
+  warn "ZooKeeper still holds the pinot $SEGMENT_LAYOUT_VERSION segment layout, which a < $SEGMENT_LAYOUT_VERSION pinot cannot read:"
+  for kind in IDEALSTATE EXTERNALVIEW CURRENTSTATE MESSAGE SEGMENTS_BUCKETED; do
+    n="$(awk -v k="$kind" '$2 == k' "$WORKDIR/seglayout.found" | wc -l | tr -d ' ')"
+    [ "$n" -gt 0 ] || continue
+    case "$kind" in
+      IDEALSTATE)        what="chunk IdealState(s)" ;;
+      EXTERNALVIEW)      what="chunk ExternalView(s)" ;;
+      CURRENTSTATE)      what="instance CurrentState(s) of a chunk" ;;
+      MESSAGE)           what="pending message(s) for a chunk" ;;
+      SEGMENTS_BUCKETED) what="SEGMENTS_BUCKETED record(s) mixed, bucketed, or of missing/unknown state" ;;
+    esac
+    ex="$(awk -v k="$kind" '$2 == k { print $4 ($3 == "-" ? "" : " (" $3 ")") " on " $1 }' "$WORKDIR/seglayout.found" \
+      | sort -u | head -5 | paste -sd ';' - | sed 's/;/; /g')"
+    warn "  $n $what, e.g. $ex"
+  done
+  segment_layout_runbook
+  die "rollback refused: chunk resources or bucketed segment metadata left in ZooKeeper (see above) -- rollback not started. --skip-segment-layout-check overrides (unsafe)"
+}
+
+# ---------------------------------------------------------------------------
 # Helm
 # ---------------------------------------------------------------------------
 
@@ -2213,6 +2517,10 @@ cmd_upgrade() {
   log "Phase 0: preflight (namespace=$NAMESPACE release=$RELEASE target=$TARGET install=$IS_INSTALL)"
   local from_version=""
   [ "$IS_INSTALL" = false ] && from_version="$(installed_version)"
+  # A downgrade below the pinot segment layout version (only 'local' gets
+  # past version_guard) is checked like a rollback, before anything else.
+  local to_version; to_version="$(target_version)"
+  segment_layout_check "$from_version" "$to_version" "$to_version"
   # Before anything is pinned or deleted: on decline/failure this dies with
   # the cluster untouched (the EXIT trap resumes/scales back).
   pre_upgrade_rollup_flush "$from_version" "$(target_version)"
@@ -2408,6 +2716,12 @@ cmd_rollback() {
   else target_rev="$(helm history "$RELEASE" -n "$NAMESPACE" -o json | jq -r '.[-2].revision // empty')"
   fi
   [ -n "$target_rev" ] || die "no previous revision to roll back to (helm history shows a single revision)"
+  # Before anything else touches the cluster: refuse while ZooKeeper holds a
+  # segment layout the target's pinot cannot read.
+  local current_version target_version
+  current_version="$(installed_version)" || exit 1
+  target_version="$(revision_version "$target_rev")" || die "cannot read helm history for revision $target_rev"
+  segment_layout_check "$current_version" "$target_version" "${target_version:-revision $target_rev (version unknown)}"
   # Capture to a file: piping into grep -q under pipefail can SIGPIPE
   # helm and misclassify the target; a read error must abort, not
   # silently downgrade to unorchestrated behavior.
