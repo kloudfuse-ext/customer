@@ -19,3 +19,46 @@ This directory contains scripts for common operations and trouble shooting the K
 == Release-specific instructions
 
 - schema-upgrade-pre-2.7.3.py
+
+=== 4.4.1: license.json
+
+Kloudfuse sends each customer one file, `license.json`: the Kubernetes Secret `kfuse-image-pull-credentials` as JSON
+(image pull secret, customer details (`org_id`), the org's ID token `api-key`, and `license.jws` for air-gapped installs).
+Before upgrading to 4.4.1, put it in the cluster, keeping the existing registry login alongside the new one so pods still on
+the previous release (or a rollback) can pull their images. `kfuse-upgrade.sh upgrade ... --license license.json` does this
+for you; Helm and Argo CD users run:
+
+----
+(umask 077
+ kubectl -n kfuse get secret kfuse-image-pull-credentials -o json \
+   | jq 'del(.metadata.resourceVersion, .metadata.uid, .metadata.creationTimestamp, .metadata.managedFields)' > secret-old.json
+ jq --slurpfile old secret-old.json '.data[".dockerconfigjson"] |= (@base64d | fromjson
+     | .auths = (($old[0].data[".dockerconfigjson"] | @base64d | fromjson | .auths) + .auths) | tojson | @base64)' \
+   license.json > license-merged.json)
+kubectl -n kfuse replace -f license-merged.json
+rm license-merged.json   # keep secret-old.json: kubectl -n kfuse replace -f secret-old.json restores the old secret
+----
+
+To update one entry, for example a renewed `license.jws` or a new `api-key`, put the new
+value in a file named after the entry and patch it in (through a private file, so the value is not on a command line):
+
+----
+k=license.jws   # or api-key
+(umask 077; printf '{"data":{"%s":"%s"}}' "$k" "$(base64 < "$k" | tr -d '\n')" > patch.json)
+kubectl -n kfuse patch secret kfuse-image-pull-credentials --patch-file patch.json
+rm patch.json
+----
+
+`kfuse-upgrade.sh upgrade ... --license license.json` checks the file and its image pull
+secret, saves the current secret to a file, and does the replace for you.
+Neither a failed upgrade nor `kfuse-upgrade.sh rollback` puts the old secret back; to restore it:
+`kubectl -n kfuse replace -f kfuse-image-pull-credentials.backup-<time>.json`, using the first backup the upgrade printed (a re-run backs up the already-replaced secret).
+
+Helm users log in to the registry with the new image pull secret (the file Kloudfuse sends keeps its entries under `data`)
+and use the release chart `oci://us-east1-docker.pkg.dev/kfuse-poc/charts/kfuse`:
+
+----
+(umask 077; jq -r '.data[".dockerconfigjson"]' license.json | base64 --decode > registry.json)
+helm upgrade kfuse oci://us-east1-docker.pkg.dev/kfuse-poc/charts/kfuse --registry-config registry.json --version <version> -n kfuse -f custom-values.yaml
+rm registry.json
+----
