@@ -64,7 +64,8 @@
 # metadata in buckets
 # (PROPERTYSTORE/SEGMENTS_BUCKETED); a < 4.4.1 pinot reads neither, and its
 # controllers, servers and brokers lose track of those segments. So
-# 'rollback' from >= 4.4.1 to a revision whose chart is < 4.4.1 (or of
+# 'rollback' from >= 4.4.1 (or an unknown installed version: no
+# kfuse-version ConfigMap) to a revision whose chart is < 4.4.1 (or of
 # unknown version) first reads ZooKeeper through each pinot controller's
 # /zk API, BEFORE anything else, and stops with nothing rolled back while an
 # IdealState, ExternalView, participant CurrentState or pending message
@@ -75,8 +76,9 @@
 # with direction=toLegacy, or CollapseSegmentChunks offline, plus
 # CleanupFlatSegmentMetadata; see docs/segment-chunks-design.md and
 # docs/segment-metadata-buckets-design.md in the pinot repo).
-# --skip-segment-layout-check skips it. 'upgrade' from >= 4.4.1 to a
-# < 4.4.1 chart (only 'local' gets past the downgrade guard) checks the same.
+# --skip-segment-layout-check skips it. 'upgrade' from >= 4.4.1, or of an
+# existing release of unknown version, to a < 4.4.1 chart (only 'local' gets
+# past the downgrade guard) checks the same; a fresh install does not.
 #
 # Options:
 #   -n <namespace>        Kubernetes namespace (default: kfuse)
@@ -1923,11 +1925,10 @@ ZK_BATCH=100              # znode reads per 'kubectl exec'
 ZK_READ_TIMEOUT=30        # seconds per znode read
 ZK_LS_SCHEMA='type == "array" and all(.[]; type == "string")'
 
-# True if going from <from> to <to> leaves SEGMENT_LAYOUT_VERSION: <from> at
-# or above it, <to> below it or unknown (empty).
-segment_layout_crosses() { # <from-version> <to-version|"">
-  [ -n "$1" ] || return 1
-  version_lt "$1" "$SEGMENT_LAYOUT_VERSION" && return 1
+# True if going from <from> to <to> may leave SEGMENT_LAYOUT_VERSION: <from>
+# at or above it or unknown (empty), <to> below it or unknown (empty).
+segment_layout_crosses() { # <from-version|""> <to-version|"">
+  if [ -n "$1" ] && version_lt "$1" "$SEGMENT_LAYOUT_VERSION"; then return 1; fi
   [ -z "$2" ] || version_lt "$2" "$SEGMENT_LAYOUT_VERSION"
 }
 
@@ -2133,14 +2134,18 @@ segment_layout_scan() ( # <controller-pod> <found-file>
 # controller of the release and dies -- before anything is rolled back --
 # while a chunk resource or a mixed/bucketed (or unknown-state)
 # SEGMENTS_BUCKETED record is left, and
-# when it cannot complete the check: only a full, clean read passes.
-segment_layout_check() { # <from-version> <to-version|""> <to-label>
-  local from="$1" to="$2" label="${3:-unknown version}" ctrls ctrl rc kind n ex what
-  [ -n "$from" ] || return 0
+# when it cannot complete the check: only a full, clean read passes. An
+# empty <from> (no kfuse-version ConfigMap on an existing release) is
+# unknown, not a fresh install: it is scanned. Only the caller knows a real
+# fresh install, which has nothing to check, and says so with "install".
+segment_layout_check() { # <from-version|""> <to-version|""> <to-label> [install]
+  local from="$1" to="$2" label="${3:-unknown version}" from_label="${1:-unknown version}" ctrls ctrl rc kind n ex what
+  [ "${4:-}" != install ] || return 0
   sort -V </dev/null >/dev/null 2>&1 \
-    || die "sort -V unavailable; cannot tell whether $from -> $label crosses $SEGMENT_LAYOUT_VERSION (use --skip-segment-layout-check to proceed without the segment layout check)"
+    || die "sort -V unavailable; cannot tell whether $from_label -> $label crosses $SEGMENT_LAYOUT_VERSION (use --skip-segment-layout-check to proceed without the segment layout check)"
   segment_layout_crosses "$from" "$to" || return 0
-  log "Phase 0: $from -> $label crosses $SEGMENT_LAYOUT_VERSION -- check ZooKeeper for pinot chunk resources and bucketed segment metadata first"
+  [ -n "$from" ] || warn "cannot tell the installed version (no kfuse-version ConfigMap) -- it may be >= $SEGMENT_LAYOUT_VERSION, so the segment layout is checked"
+  log "Phase 0: $from_label -> $label crosses $SEGMENT_LAYOUT_VERSION -- check ZooKeeper for pinot chunk resources and bucketed segment metadata first"
   if [ "$SKIP_SEGMENT_LAYOUT_CHECK" = true ]; then
     warn "SKIPPED (--skip-segment-layout-check): if any table still has chunk resources or mixed/bucketed segment metadata, the < $SEGMENT_LAYOUT_VERSION pinot controllers, servers and brokers will not see those segments"
     return 0
@@ -2520,7 +2525,9 @@ cmd_upgrade() {
   # A downgrade below the pinot segment layout version (only 'local' gets
   # past version_guard) is checked like a rollback, before anything else.
   local to_version; to_version="$(target_version)"
-  segment_layout_check "$from_version" "$to_version" "$to_version"
+  # IS_INSTALL, not an empty from_version, marks a fresh install: an
+  # existing release without a kfuse-version ConfigMap is checked.
+  segment_layout_check "$from_version" "$to_version" "$to_version" "$([ "$IS_INSTALL" = true ] && echo install)"
   # Before anything is pinned or deleted: on decline/failure this dies with
   # the cluster untouched (the EXIT trap resumes/scales back).
   pre_upgrade_rollup_flush "$from_version" "$(target_version)"
@@ -2717,7 +2724,8 @@ cmd_rollback() {
   fi
   [ -n "$target_rev" ] || die "no previous revision to roll back to (helm history shows a single revision)"
   # Before anything else touches the cluster: refuse while ZooKeeper holds a
-  # segment layout the target's pinot cannot read.
+  # segment layout the target's pinot cannot read. A rollback is never a
+  # fresh install: an unknown current version is scanned.
   local current_version target_version
   current_version="$(installed_version)" || exit 1
   target_version="$(revision_version "$target_rev")" || die "cannot read helm history for revision $target_rev"
