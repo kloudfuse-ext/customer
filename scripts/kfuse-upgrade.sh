@@ -70,7 +70,8 @@
 # the installed version says (an interrupted rollback, or a < 4.4.1 chart
 # with a 4.4.1 pinot image), and when the target's pinot image differs from
 # the live StatefulSets' (a pinot tag cannot be ordered), except for an
-# upgrade to a chart newer than the installed one. It stops while an
+# upgrade to a chart newer than the installed one whose pinot image the
+# values (-f, --set) do not set. It stops while an
 # IdealState, ExternalView, participant CurrentState or pending message
 # names a chunk, a SEGMENTS_BUCKETED record is 'mixed', 'bucketed', or has a
 # missing or unknown state ('flat' and 'deleted' pass), or a table config
@@ -1004,6 +1005,9 @@ restart_one_sts() { # <sts> <class> <replicas>
     return 0
   fi
 
+  # Just before the first pod deletion: the pinot re-check, if armed (an
+  # up-to-date StatefulSet above leaves it armed).
+  pre_pinot_restart "$class"
   log "Restarting $sts ($class, mode=$mode):$stale"
   if [ "$mode" = "recreate" ]; then
     # OnDelete + podManagementPolicy: Parallel => all replacements of a batch
@@ -1055,6 +1059,10 @@ restart_group() { # <list-file>
   done < "$list"
 
   if [ -n "${pods// /}" ]; then
+    # The pinot re-check, if armed, only when a pinot member has pods to
+    # delete (the members with targets: more than 3 fields in the plan).
+    # shellcheck disable=SC2046
+    pre_pinot_restart $(awk 'NF > 3 { print $2 }' "$WORKDIR/group.plan")
     log "Recreating together:$names"
     info "pods:$pods"
     # Round-robin across the members (each member's pods stay highest
@@ -1086,7 +1094,6 @@ restart_from_list() { # <list-file> <class...>
       [ "$c" = "$class" ] || continue
       g="$(recreate_group_of "$sts" "$c")"
       if [ -z "$g" ]; then
-        pre_pinot_restart "$c"
         restart_one_sts "$sts" "$c" "$replicas"
         continue
       fi
@@ -1099,8 +1106,6 @@ restart_from_list() { # <list-file> <class...>
             && echo "$s2 $c2 $r2" >> "$WORKDIR/group.list"
         done < "$list"
       done
-      # shellcheck disable=SC2046
-      pre_pinot_restart $(awk '{ print $2 }' "$WORKDIR/group.list")
       restart_group "$WORKDIR/group.list"
     done < "$list"
   done
@@ -2047,6 +2052,29 @@ pinot_image_changes() { # <split-manifest-dir>
     || echo "cannot compare the pinot images"
 }
 
+# Prints the pinot image settings in the values of this run (the -f files
+# and --set), one "<subchart key>: <setting>, ..." line per pinot subchart
+# key (pinot, pinot-*) that sets anything under an 'image' key; nothing when
+# none does, so the chart's own pinot image renders. The values go through
+# helm itself (a template of an empty chart prints .Values), so helm's own
+# merge of the files and --set applies and no YAML parser is needed. Fails
+# when that does not work: the caller then compares the images.
+user_pinot_image_values() {
+  local c="$WORKDIR/values-dump"
+  { rm -rf "$c" && mkdir -p "$c/templates" \
+      && printf 'apiVersion: v2\nname: kfuse-values-dump\nversion: 0.0.0\n' > "$c/Chart.yaml" \
+      && printf '%s\n' '{{ .Values | toJson }}' > "$c/templates/values.json"; } 2>/dev/null || return 1
+  # shellcheck disable=SC2086
+  helm template kfuse-values-dump "$c" -f "$VALUES_FILE" $VALUES_ARGS $SET_ARGS \
+    > "$WORKDIR/values-dump.out" 2>"$WORKDIR/values-dump.err" || return 1
+  grep -v '^---\|^#' "$WORKDIR/values-dump.out" | jq -r '
+    to_entries[]
+    | select((.key == "pinot" or (.key | startswith("pinot-"))) and (.value | type == "object"))
+    | [.value | paths(scalars) | select(any(.[]; . == "image")) | map(tostring) | join(".")] as $p
+    | select($p | length > 0)
+    | "\(.key): \($p | join(", "))"' 2>/dev/null
+}
+
 # Prints a line of the runbook (stderr, indented, no prefix).
 rb() { printf '    %s\n' "$*" >&2; }
 
@@ -2405,13 +2433,14 @@ segment_layout_scan() ( # <controller-pod> <found-file>
 #     says (an interrupted rollback, a < 4.4.1 chart with a 4.4.1 pinot);
 #   - otherwise, when the pinot image of the target differs from the live
 #     one (pinot_image_changes) -- for an upgrade, only unless the target
-#     chart is newer than a known installed version (then its pinot image is
-#     not older).
+#     chart is newer than a known installed version and the values of this
+#     run set no pinot image (user_pinot_image_values): the chart's own
+#     pinot image is then not older. An image the values pin can be.
 # A fresh install has nothing to check. <target-dir> holds the target
 # manifest, split (split_manifest). Sets SEGMENT_LAYOUT_CHECKED when it ran
 # the check, for the re-checks (segment_layout_recheck).
 segment_layout_check() { # <install|upgrade|rollback> <from-version|""> <to-version|""> <to-label> <target-dir> <rerun-command>
-  local op="$1" from="$2" to="$3" label="$4" dir="$5" why="" changes
+  local op="$1" from="$2" to="$3" label="$4" dir="$5" why="" changes overrides=""
   [ "$op" != install ] || return 0
   SEGMENT_LAYOUT_OP="$op"; SEGMENT_LAYOUT_FROM="${from:-unknown version}"; SEGMENT_LAYOUT_TO="$label"
   SEGMENT_LAYOUT_RERUN="$6"
@@ -2425,9 +2454,14 @@ segment_layout_check() { # <install|upgrade|rollback> <from-version|""> <to-vers
     why="the target ($label) is not a version x.y.z, so its pinot may be older than $SEGMENT_LAYOUT_VERSION"
   elif version_lt "$to" "$SEGMENT_LAYOUT_VERSION"; then
     why="the target $to is below $SEGMENT_LAYOUT_VERSION"
-  elif [ "$op" = upgrade ] && version_known "$from" && version_lt "$from" "$to"; then
-    :
+  elif [ "$op" = upgrade ] && version_known "$from" && version_lt "$from" "$to" \
+       && overrides="$(user_pinot_image_values)" && [ -z "$overrides" ]; then
+    : # a newer chart, with its own pinot image: not older than the installed one
   else
+    # A newer chart whose pinot image the values set (or whose values could
+    # not be read) is no better than an unknown image: compare it too.
+    [ "$op" != upgrade ] || ! version_known "$from" || ! version_lt "$from" "$to" \
+      || info "segment layout: the values set the pinot image (${overrides:-the values could not be read}) -- comparing it with the live one"
     changes="$(pinot_image_changes "$dir")"
     if [ -n "$changes" ]; then
       why="the pinot image changes, and which pinot an image tag holds cannot be told from it: $(printf '%s\n' "$changes" | head -5 | paste -sd ';' - | sed 's/;/; /g')"
@@ -2460,8 +2494,9 @@ segment_layout_recheck() {
 }
 
 # Set (to segment_layout_restart_hook) for a run that checked the layout and
-# restarts pods itself; restart_from_list calls it once, just before the
-# first pinot StatefulSet (or a group with one) restarts.
+# restarts pods itself. restart_one_sts and restart_group call it once, just
+# before the first pod of a pinot StatefulSet is deleted; a pinot
+# StatefulSet with nothing to restart leaves it armed.
 PRE_PINOT_RESTART_HOOK=""
 segment_layout_restart_hook() {
   # A stop here is explained by segment_layout_state, not by the EXIT
