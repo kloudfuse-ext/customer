@@ -65,13 +65,10 @@ If you see the `Unable to retrieve some image pull secrets (kfuse-image-pull-cre
 running this command.
 
 ```
-kubectl create secret docker-registry kfuse-image-pull-credentials \
-        --namespace='kfuse' --docker-server 'us.gcr.io' --docker-username _json_key \
-        --docker-email 'container-registry@mvp-demo-301906.iam.gserviceaccount.com' \
-        --docker-password=''"$(cat token.json)"''
+kubectl -n kfuse apply -f license.json
 ```
 
-The token.json is the credentials giving to you to access the above registry.
+license.json is the file Kloudfuse sent you; it holds the image pull secret for the registry above.
 
 ### Pod: kfuse-kafka-topic-creation
 

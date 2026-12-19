@@ -80,6 +80,11 @@
 # existing release of unknown version, to a < 4.4.1 chart (only 'local' gets
 # past the downgrade guard) checks the same; a fresh install does not.
 #
+# 4.4.1 licensing: the customer's secret kfuse-image-pull-credentials is checked
+# (and, for a 4.4.1+ target, its image pull secret must download the chart) before
+# anything changes; --license <license.json> first backs it up and replaces it.
+# Safe to re-run; helm users do the replace by hand (README.adoc).
+#
 # Options:
 #   -n <namespace>        Kubernetes namespace (default: kfuse)
 #   -r <release>          Helm release name (default: kfuse)
@@ -120,9 +125,14 @@
 #   --force-restart <glob> Restart matching STS even if its revision is
 #                         unchanged (repeatable)
 #   --chart-dir <path>    Local chart dir for 'local' (default: <repo>/kfuse)
-#   --token <token.json>  Registry service-account key (customer installs).
-#                         Without it, gcloud is used if available; otherwise
-#                         an existing 'helm registry login' session is assumed.
+#   --license <license.json>
+#                         The license.json Kloudfuse sent (the Secret
+#                         kfuse-image-pull-credentials as JSON): replaces the
+#                         secret's contents before the upgrade, and its image
+#                         pull secret logs in to the registry.
+#                         Without --license, gcloud is used if available;
+#                         otherwise an existing 'helm registry login' session
+#                         is assumed.
 #   --skip-login          Skip helm registry login entirely
 #   --skip-deps           Skip 'helm dep update' for local installs
 #   --job-timeout <sec>   Timeout waiting for each job (default: 1800)
@@ -163,8 +173,10 @@
 #                         resources and mixed/bucketed segment metadata
 #                         records when rolling back below 4.4.1. Unsafe: a
 #                         < 4.4.1 pinot cannot see the segments they hold
-#   --dry-run             (upgrade) render with --dry-run=server and diff
-#                         against the live release manifest; no changes made
+#   --dry-run             (upgrade) check the secret, print the secret step, and
+#                         diff against the live release; no changes made.
+#                         The diff renders with global.disableLookupValidations=true,
+#                         which also skips the chart's other lookup checks.
 #
 # Resuming: if an upgrade stops partway through the restarts (a timeout, a
 # failed health check, Ctrl-C), re-run the same 'upgrade' command. helm is a
@@ -191,7 +203,11 @@ set -f
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-OCI_CHART="oci://us-east1-docker.pkg.dev/mvp-demo-301906/kfuse-helm/kfuse"
+# Charts from 4.4.1 on are in the release registry; older ones only in the
+# internal one.
+RELEASE_CHART="oci://us-east1-docker.pkg.dev/kfuse-poc/charts/kfuse"
+INTERNAL_CHART="oci://us-east1-docker.pkg.dev/mvp-demo-301906/kfuse-helm/kfuse"
+OCI_CHART=""              # by target version (helm_chart_args)
 REGISTRY_HOST="us-east1-docker.pkg.dev"
 
 # Restart order. Classes are derived from STS labels in discover_sts, so all
@@ -247,7 +263,7 @@ SERVER_HEALTH_TIMEOUT=2700  # pinot server readiness (segment load) per pod
 BATCH_SIZE=0              # recreate: max pods deleted at once (0 = all)
 ERROR_SEGMENT_TIMEOUT=900 # wait for ERROR segments to clear after the server phase
 LEADER_TIMEOUT=900        # wait for every lead-controller partition to have a MASTER
-TOKEN_FILE=""
+LICENSE_FILE=""
 SKIP_LOGIN=false
 SKIP_DEPS=false
 ASSUME_YES=false
@@ -351,7 +367,7 @@ while [ $# -gt 0 ]; do
     --recreate-together) RECREATE_GROUPS="$RECREATE_GROUPS $2"; shift 2 ;;
     --force-restart) FORCE_GLOBS="$FORCE_GLOBS $2"; shift 2 ;;
     --chart-dir) CHART_DIR="$2"; shift 2 ;;
-    --token) TOKEN_FILE="$2"; shift 2 ;;
+    --license) LICENSE_FILE="$2"; shift 2 ;;
     --skip-login) SKIP_LOGIN=true; shift ;;
     --skip-deps) SKIP_DEPS=true; shift ;;
     --job-timeout) JOB_TIMEOUT="$2"; shift 2 ;;
@@ -2187,23 +2203,148 @@ segment_layout_check() { # <from-version|""> <to-version|""> <to-label> [install
 }
 
 # ---------------------------------------------------------------------------
+# 4.4.1 licensing: the customer's secret
+# ---------------------------------------------------------------------------
+LICENSE_VERSION="4.4.1"
+PULL_SECRET="kfuse-image-pull-credentials"
+
+# The --license file (license.json, a Secret as JSON), checked to be JSON.
+license_file_json() {
+  jq -c . "$LICENSE_FILE" 2>"$WORKDIR/license-file.err" \
+    || die "cannot read $LICENSE_FILE as JSON: $(tail -1 "$WORKDIR/license-file.err" 2>/dev/null) -- use the license.json Kloudfuse sent"
+}
+
+# Succeeds when the Docker config file <file> holds no registry login.
+no_image_pull_secret() { # <file>
+  jq -e '(.auths // {}) | length == 0' "$1" >/dev/null
+}
+
+# Prints entry <key> of the Secret JSON on stdin, decoded.
+secret_entry() { # <key>
+  jq -er --arg k "$1" 'if .stringData[$k] != null then .stringData[$k] elif .data[$k] != null then .data[$k] | @base64d else error("no \($k)") end'
+}
+
+# Fails unless the Secret JSON on stdin is the customer's secret with the
+# entries every install has; the chart checks the ones that depend on the
+# install.
+check_customer_secret() { # <what>
+  jq -e --arg n "$PULL_SECRET" '.apiVersion == "v1" and .kind == "Secret" and .metadata.name == $n
+      and .type == "kubernetes.io/dockerconfigjson"
+      and ((.data // {}) as $d | (.stringData // {}) as $s
+           | all(".dockerconfigjson", "customer.json", "api-key";
+               (if $s[.] != null then $s[.] elif $d[.] != null then $d[.] | @base64d else "" end)
+               | type == "string" and . != ""))' >/dev/null 2>&1 \
+    || die "$1 is not a license.json from Kloudfuse (expected a v1 Secret named $PULL_SECRET, type kubernetes.io/dockerconfigjson, with .dockerconfigjson, customer.json and api-key) -- use the license.json Kloudfuse sent"
+}
+
+# Saves the live secret, without its server-set fields, to a file in the
+# current directory (the work dir is removed on exit), so a wrong license.json
+# can be undone with kubectl replace -f.
+backup_pull_secret() {
+  local f
+  f="./$PULL_SECRET.backup-$(date -u +%Y%m%dT%H%M%SZ).json"
+  if ! kubectl -n "$NAMESPACE" get secret "$PULL_SECRET" -o json > "$WORKDIR/secret-live.json" 2>"$WORKDIR/secret.err"; then
+    grep -qi 'not found' "$WORKDIR/secret.err" \
+      || die "cannot read secret $PULL_SECRET to back it up: $(tail -1 "$WORKDIR/secret.err" 2>/dev/null)"
+    info "no $PULL_SECRET to back up"
+    return 0
+  fi
+  ( umask 077
+    jq 'del(.metadata.resourceVersion, .metadata.uid, .metadata.creationTimestamp, .metadata.managedFields,
+            .metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"])' \
+      "$WORKDIR/secret-live.json" > "$f" ) || die "cannot write the backup of $PULL_SECRET to $f"
+  info "saved $PULL_SECRET to $f; to restore: kubectl -n $NAMESPACE replace -f $f"
+}
+
+# Backs up the live secret and replaces it from license.json (--license). Called
+# after license_preflight and render_target, so a failure there changes nothing.
+replace_pull_secret() {
+  [ -n "$LICENSE_FILE" ] || return 0
+  if [ "$DRY_RUN" = true ]; then
+    log "Dry run: would save the current $PULL_SECRET to a file, then replace its contents from $LICENSE_FILE, keeping its registry logins for registries $LICENSE_FILE does not have"
+    return 0
+  fi
+  log "Replacing the contents of $PULL_SECRET from $LICENSE_FILE"
+  backup_pull_secret
+  # Keep the live secret's registry logins (license.json's win for the same
+  # registry), so pods still on the previous release, and a rollback, can pull.
+  { [ -s "$WORKDIR/secret-live.json" ] && secret_entry .dockerconfigjson < "$WORKDIR/secret-live.json"; } \
+    > "$WORKDIR/auths-live.json" 2>/dev/null || echo '{}' > "$WORKDIR/auths-live.json"
+  secret_entry .dockerconfigjson < "$WORKDIR/license-file.json" > "$WORKDIR/auths-license.json"
+  jq --slurpfile old "$WORKDIR/auths-live.json" --slurpfile new "$WORKDIR/auths-license.json" \
+      '.data[".dockerconfigjson"] = ($new[0] | .auths = (($old[0].auths // {}) + (.auths // {})) | tojson | @base64)
+       | del(.stringData[".dockerconfigjson"])' "$WORKDIR/license-file.json" > "$WORKDIR/secret-new.json" \
+    || die "cannot merge the registry logins of $PULL_SECRET into $LICENSE_FILE"
+  kubectl -n "$NAMESPACE" replace -f "$WORKDIR/secret-new.json" >/dev/null 2>"$WORKDIR/secret.err" && return 0
+  grep -qi 'not found' "$WORKDIR/secret.err" && kubectl -n "$NAMESPACE" create -f "$WORKDIR/secret-new.json" >/dev/null && return 0
+  die "cannot replace $PULL_SECRET from $LICENSE_FILE: $(tail -1 "$WORKDIR/secret.err" 2>/dev/null)"
+}
+
+# Before anything changes. For a target at or above LICENSE_VERSION, the
+# secret to use (license.json from --license, checked in cmd_upgrade, else the live one)
+# is checked and its image pull secret must download the target chart. A bad secret
+# stops the upgrade here.
+license_preflight() { # <to-version>
+  local to="$1" json="" what
+  [ -z "$LICENSE_FILE" ] || json="$(cat "$WORKDIR/license-file.json")" what="$LICENSE_FILE"
+  if [ -n "$to" ] && ! version_lt "$to" "$LICENSE_VERSION"; then
+    log "Checking ${LICENSE_FILE:-secret $PULL_SECRET} for $to: entries and image pull secret"
+    if [ -z "$json" ]; then
+      json="$(kubectl -n "$NAMESPACE" get secret "$PULL_SECRET" -o json 2>"$WORKDIR/secret.err")" \
+        || die "cannot read secret $PULL_SECRET: $(tail -1 "$WORKDIR/secret.err" 2>/dev/null) -- $to needs it: pass the license.json Kloudfuse sent with --license"
+      what="secret $PULL_SECRET"
+      printf '%s' "$json" | check_customer_secret "$what"
+    fi
+    printf '%s' "$json" | secret_entry .dockerconfigjson > "$WORKDIR/pull-test.json"
+    if no_image_pull_secret "$WORKDIR/pull-test.json"; then
+      info "$what has no image pull secret (images come from elsewhere) -- no pull test"
+    elif [ "$TARGET" = local ]; then
+      info "local chart -- no pull test"
+    elif [ -n "$LICENSE_FILE" ] && [ "$IS_INSTALL" = false ]; then
+      : # render_target downloads the chart with this key
+    else
+      HELM_REGISTRY_CONFIG="$WORKDIR/pull-test.json" helm show chart "$OCI_CHART" --version "$TARGET" \
+          >/dev/null 2>"$WORKDIR/pull-test.err" \
+        || die "the image pull secret in $what cannot download $OCI_CHART $TARGET: $(tail -1 "$WORKDIR/pull-test.err" 2>/dev/null) -- nothing has been changed"
+      info "the image pull secret in $what downloads $OCI_CHART $TARGET"
+    fi
+  fi
+}
+
+# Renders the upgrade target client-side into the split manifest
+# $WORKDIR/target. Lookups are off: the chart's own check of the secret
+# would stop the render before the step that satisfies it.
+render_target() {
+  # shellcheck disable=SC2086
+  helm template "$RELEASE" $CHART_ARGS_STR -n "$NAMESPACE" \
+      -f "$VALUES_FILE" $VALUES_ARGS -f "$ONDELETE_FILE" $SET_ARGS \
+      --set global.disableLookupValidations=true > "$WORKDIR/target.yaml" 2>"$WORKDIR/target.err" \
+    || die "cannot render the target chart: $(tail -1 "$WORKDIR/target.err" 2>/dev/null) -- nothing has been changed"
+  split_manifest "$WORKDIR/target.yaml" "$WORKDIR/target"
+}
+
+# ---------------------------------------------------------------------------
 # Helm
 # ---------------------------------------------------------------------------
 
 registry_login() {
   [ "$SKIP_LOGIN" = true ] && return 0
-  if [ -n "$TOKEN_FILE" ]; then
-    # Customer flow: service-account key from the Kloudfuse trial/license
-    # (see docs: setup/install/helm.adoc).
-    [ -f "$TOKEN_FILE" ] || die "token file not found: $TOKEN_FILE"
-    log "Logging in to $REGISTRY_HOST with $TOKEN_FILE"
-    helm registry login -u _json_key --password-stdin "$REGISTRY_HOST" < "$TOKEN_FILE"
+  if [ -n "$LICENSE_FILE" ]; then
+    # The image pull secret is a Docker config, the format helm keeps its registry
+    # logins in, so helm reads it directly.
+    secret_entry .dockerconfigjson < "$WORKDIR/license-file.json" > "$WORKDIR/registry.json"
+    if no_image_pull_secret "$WORKDIR/registry.json"; then
+      info "$LICENSE_FILE has no image pull secret -- keeping the existing helm registry login"
+      return 0
+    fi
+    log "Logging in to $REGISTRY_HOST with the image pull secret in $LICENSE_FILE"
+    export HELM_REGISTRY_CONFIG="$WORKDIR/registry.json"
   elif command -v gcloud >/dev/null 2>&1; then
     log "Logging in to $REGISTRY_HOST via gcloud"
     gcloud auth print-access-token | helm registry login -u oauth2accesstoken --password-stdin "$REGISTRY_HOST"
   else
     # helm caches registry credentials from any earlier 'helm registry login'
-    info "no gcloud and no --token given; relying on an existing helm registry login session"
+    info "no gcloud and no --license given; relying on an existing helm registry login session"
   fi
 }
 
@@ -2255,6 +2396,9 @@ helm_chart_args() { # sets CHART_ARGS_STR
     fi
     CHART_ARGS_STR="$CHART_DIR"
   else
+    # Releases from LICENSE_VERSION on are published to the release registry;
+    # older ones only exist in the internal one.
+    if version_lt "$TARGET" "$LICENSE_VERSION"; then OCI_CHART="$INTERNAL_CHART"; else OCI_CHART="$RELEASE_CHART"; fi
     registry_login
     version_guard "$TARGET"
     CHART_ARGS_STR="$OCI_CHART --version $TARGET"
@@ -2287,6 +2431,10 @@ split_manifest() { # <infile> <outdir>
 }
 
 dry_run_diff() {
+  # The chart's check of the live secret would fail here: a dry run does not
+  # replace the secret. license_preflight covers it.
+  local SET_ARGS="$SET_ARGS --set global.disableLookupValidations=true"
+  info "dry run: the chart's check of $PULL_SECRET is skipped (global.disableLookupValidations=true); this script's preflight above covers it"
   if [ "$IS_INSTALL" = true ]; then
     log "Release $RELEASE not found -- rendering fresh-install manifest (no diff)"
     # No live objects to look up yet, so plain client-side render.
@@ -2491,7 +2639,12 @@ cmd_upgrade() {
   VALUES_FILE="${1:-}"; TARGET="${2:-}"
   [ -n "$VALUES_FILE" ] && [ -n "$TARGET" ] || die "usage: $0 upgrade <values.yaml> <version|local> [options]"
   [ -f "$VALUES_FILE" ] || die "values file not found: $VALUES_FILE"
+  [ -z "$LICENSE_FILE" ] || [ -f "$LICENSE_FILE" ] || die "license file not found: $LICENSE_FILE"
   need kubectl; need helm; need jq
+  if [ -n "$LICENSE_FILE" ]; then
+    license_file_json > "$WORKDIR/license-file.json"
+    check_customer_secret "$LICENSE_FILE" < "$WORKDIR/license-file.json"
+  fi
 
   # Fresh install vs upgrade: on install there is nothing to restart --
   # StatefulSets create their pods normally regardless of OnDelete, and the
@@ -2508,6 +2661,9 @@ cmd_upgrade() {
   helm_chart_args
 
   if [ "$DRY_RUN" = true ]; then
+    license_preflight "$(target_version)"
+    [ "$IS_INSTALL" = true ] || render_target
+    replace_pull_secret
     dry_run_diff
     return 0
   fi
@@ -2528,8 +2684,12 @@ cmd_upgrade() {
   # IS_INSTALL, not an empty from_version, marks a fresh install: an
   # existing release without a kfuse-version ConfigMap is checked.
   segment_layout_check "$from_version" "$to_version" "$to_version" "$([ "$IS_INSTALL" = true ] && echo install)"
-  # Before anything is pinned or deleted: on decline/failure this dies with
-  # the cluster untouched (the EXIT trap resumes/scales back).
+  # Checks first: a failure there dies with the cluster untouched. Then the
+  # secret is replaced (backed up first); later failures and rollback leave
+  # the new secret in place.
+  license_preflight "$(target_version)"
+  [ "$IS_INSTALL" = true ] || render_target
+  replace_pull_secret
   pre_upgrade_rollup_flush "$from_version" "$(target_version)"
   delete_stale_jobs
   snapshot_schemas "$WORKDIR/schemas.pre"
