@@ -55,10 +55,10 @@ Neither a failed upgrade nor `kfuse-upgrade.sh rollback` puts the old secret bac
 `kubectl -n kfuse replace -f kfuse-image-pull-credentials.backup-<time>.json`, using the first backup the upgrade printed (a re-run backs up the already-replaced secret).
 
 Helm users log in to the registry with the new image pull secret (the file Kloudfuse sends keeps its entries under `data`)
-and use the release chart `oci://us-east1-docker.pkg.dev/kfuse-poc/charts/kfuse`:
+and use the release chart `oci://us-docker.pkg.dev/kloudfuse-releases/charts/kfuse`:
 
 ----
 (umask 077; jq -r '.data[".dockerconfigjson"]' license.json | base64 --decode > registry.json)
-helm upgrade kfuse oci://us-east1-docker.pkg.dev/kfuse-poc/charts/kfuse --registry-config registry.json --version <version> -n kfuse -f custom-values.yaml
+helm upgrade kfuse oci://us-docker.pkg.dev/kloudfuse-releases/charts/kfuse --registry-config registry.json --version <version> -n kfuse -f custom-values.yaml
 rm registry.json
 ----

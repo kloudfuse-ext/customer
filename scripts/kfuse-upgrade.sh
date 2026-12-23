@@ -218,10 +218,10 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 # Charts from 4.4.1 on are in the release registry; older ones only in the
 # internal one.
-RELEASE_CHART="oci://us-east1-docker.pkg.dev/kfuse-poc/charts/kfuse"
+RELEASE_CHART="oci://us-docker.pkg.dev/kloudfuse-releases/charts/kfuse"
 INTERNAL_CHART="oci://us-east1-docker.pkg.dev/mvp-demo-301906/kfuse-helm/kfuse"
 OCI_CHART=""              # by target version (helm_chart_args)
-REGISTRY_HOST="us-east1-docker.pkg.dev"
+REGISTRY_HOST="us-east1-docker.pkg.dev"  # OCI_CHART's registry; for 'local', the chart dependencies'
 
 # Restart order. Classes are derived from STS labels in discover_sts, so all
 # pinot aliases (pinot-logs, pinot-metrics, ...) fall into the same classes.
@@ -2768,6 +2768,7 @@ helm_chart_args() { # sets CHART_ARGS_STR
     # Releases from LICENSE_VERSION on are published to the release registry;
     # older ones only exist in the internal one.
     if version_lt "$TARGET" "$LICENSE_VERSION"; then OCI_CHART="$INTERNAL_CHART"; else OCI_CHART="$RELEASE_CHART"; fi
+    REGISTRY_HOST="${OCI_CHART#oci://}"; REGISTRY_HOST="${REGISTRY_HOST%%/*}"
     registry_login
     version_guard "$TARGET"
     CHART_ARGS_STR="$OCI_CHART --version $TARGET"
