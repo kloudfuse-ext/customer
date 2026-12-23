@@ -2927,6 +2927,18 @@ check_customer_secret() { # <what>
     || die "$1 is not a license.json from Kloudfuse (expected a v1 Secret named $PULL_SECRET, type kubernetes.io/dockerconfigjson, with .dockerconfigjson, customer.json and api-key) -- use the license.json Kloudfuse sent"
 }
 
+# Fails when the Secret JSON on stdin is for another org than the installed
+# cluster's (kfuse-version's orgId; nothing to compare with on a fresh install,
+# where the chart checks it against the values).
+check_license_org() { # <what>
+  local org cluster_org
+  org="$(secret_entry customer.json | jq -r '.org_id // ""' 2>/dev/null)"     || die "customer.json in $1 is not valid JSON -- use the license.json Kloudfuse sent"
+  if ! cluster_org="$(kubectl -n "$NAMESPACE" get cm kfuse-version -o jsonpath='{.data.orgId}' 2>"$WORKDIR/org.err")"; then
+    grep -qi 'not found' "$WORKDIR/org.err"       || die "cannot read kfuse-version ConfigMap: $(tail -1 "$WORKDIR/org.err" 2>/dev/null)"
+  fi
+  [ -z "$cluster_org" ] || [ "$org" = "$cluster_org" ]     || die "$1 is for org '$org', but this cluster's orgId is '$cluster_org' -- use the license.json for '$cluster_org' (ask Kloudfuse for it if there is none); nothing has been changed"
+}
+
 # Saves the live secret, without its server-set fields, to a file in the
 # current directory (the work dir is removed on exit), so a wrong license.json
 # can be undone with kubectl replace -f.
@@ -2984,6 +2996,7 @@ license_preflight() { # <to-version>
         || die "cannot read secret $PULL_SECRET: $(tail -1 "$WORKDIR/secret.err" 2>/dev/null) -- $to needs it: pass the license.json Kloudfuse sent with --license"
       what="secret $PULL_SECRET"
       printf '%s' "$json" | check_customer_secret "$what"
+      printf '%s' "$json" | check_license_org "$what"
     fi
     printf '%s' "$json" | secret_entry .dockerconfigjson > "$WORKDIR/pull-test.json"
     if no_image_pull_secret "$WORKDIR/pull-test.json"; then
@@ -3335,6 +3348,7 @@ cmd_upgrade() {
   if [ -n "$LICENSE_FILE" ]; then
     license_file_json > "$WORKDIR/license-file.json"
     check_customer_secret "$LICENSE_FILE" < "$WORKDIR/license-file.json"
+    check_license_org "$LICENSE_FILE" < "$WORKDIR/license-file.json"
   fi
 
   # Fresh install vs upgrade: on install there is nothing to restart --
