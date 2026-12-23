@@ -74,7 +74,11 @@
 # for a rollback) set the pinot image and that image differs from the live
 # StatefulSets' or from what any running pinot pod runs (a pinot tag cannot
 # be ordered; after a stopped run the pods do not run the spec's image). A
-# >= 4.4.1 chart on its own pinot image is not checked. It stops while an
+# >= 4.4.1 chart on its own pinot image is not checked, and neither is a
+# run that changes nothing for pinot: every replica of every pinot
+# StatefulSet has its pod and every pod already runs the target's image
+# (the way back from an upgrade stopped after setup-pinot set mode chunked,
+# before any pinot restart). It stops while an
 # IdealState, ExternalView, participant CurrentState or pending message
 # names a chunk, a SEGMENTS_BUCKETED record is 'mixed', 'bucketed', or has a
 # missing or unknown state ('flat' and 'deleted' pass), or a table config
@@ -2173,7 +2177,10 @@ pinot_running_state() {
   [ -s "$WORKDIR/run-pods.list" ] || return 0
   RUN_READ=true
   RUN_DESC="$(awk '{ n[$3]++ } END { for (i in n) printf "%s%s (%d pod(s))", (c++ ? "; " : ""), i, n[i] }' "$WORKDIR/run-pods.list")"
-  awk 'NR == FNR { spec[$1] = $2; next } $3 != spec[$1] { bad = 1 } END { exit bad }' \
+  # An image that could not be told ('?', in the spec or a pod) is never a
+  # match: a '?' spec and a '?' pod prove nothing.
+  awk 'NR == FNR { if ($2 == "?") bad = 1; spec[$1] = $2; next }
+       !($1 in spec) || $3 == "?" || $3 != spec[$1] { bad = 1 } END { exit bad }' \
     "$WORKDIR/img-live.list" "$WORKDIR/run-pods.list" && RUN_SPEC=true
   # Per StatefulSet the one image its pods run.
   if awk '$3 == "?" { bad = 1 } { if (($1 in img) && img[$1] != $3) bad = 1; img[$1] = $3 }
@@ -2187,12 +2194,12 @@ pinot_running_state() {
     revision_pinot_images "$r" || continue
     v="${chart#kfuse-}"
     if [ "$RUN_UNIFORM" = true ] && [ -z "$RUN_REV" ] \
-       && awk 'NR == FNR { rev[$1] = $2; next } !($1 in rev) || rev[$1] != $2 { bad = 1 } END { exit bad }' \
+       && awk 'NR == FNR { rev[$1] = $2; next } !($1 in rev) || rev[$1] == "?" || rev[$1] != $2 { bad = 1 } END { exit bad }' \
             "$WORKDIR/rev-$r.list" "$WORKDIR/run-sts.list"; then
       RUN_REV="$r" RUN_VER="$v"
     fi
     if [ "$RUN_PRE" = false ] && version_known "$v" && version_lt "$v" "$SEGMENT_LAYOUT_VERSION" \
-       && awk 'NR == FNR { rev[$1] = $2; next } ($1 in rev) && rev[$1] == $3 { hit = 1 } END { exit !hit }' \
+       && awk 'NR == FNR { rev[$1] = $2; next } ($1 in rev) && $3 != "?" && rev[$1] == $3 { hit = 1 } END { exit !hit }' \
             "$WORKDIR/rev-$r.list" "$WORKDIR/run-pods.list"; then
       local ov
       if ov="$(revision_pinot_image_values "$r")" && [ -z "$ov" ]; then RUN_PRE=true; fi
@@ -2213,6 +2220,8 @@ pinot_running_advice() {
   warn "act promptly: a pinot pod that crashes, is evicted or is deleted comes back on its StatefulSet's image, which may not read this layout. Do not restart pinot pods ('restart' of them is checked)."
   if [ "$RUN_UNIFORM" = true ] && [ -n "$RUN_REV" ]; then
     warn "they run the pinot images of helm revision $RUN_REV (chart $RUN_VER). To bring helm back to what runs: $0 rollback $RUN_REV [your usual options]"
+    pinot_runs_target "$WORKDIR/rev-$RUN_REV" \
+      || warn "not every pinot replica has a pod running those images, so that rollback checks ZooKeeper first and can refuse: get every pinot pod back up (without deleting any) first"
   else
     warn "no single helm revision has the images the pinot pods run (they differ among themselves, or no revision matches). Find the revision whose pinot images match the running pods -- 'helm history $RELEASE -n $NAMESPACE', then 'helm get manifest $RELEASE -n $NAMESPACE --revision <N> | grep image:' -- and roll back to it by number. Do not use --skip-segment-layout-check."
   fi
@@ -2585,6 +2594,33 @@ segment_layout_scan() ( # <controller-pod> <found-file>
   fi
 )
 
+# True when this run changes nothing for pinot: every replica of every
+# pinot StatefulSet has its pod (<sts>-0 .. <sts>-<replicas-1>), and every
+# pinot pod's main container already runs the image the target manifest
+# (split into <dir>) gives its StatefulSet, with the same pinot
+# StatefulSets on both sides and no image unknown. The pinot that runs
+# then is the pinot that will run, whatever ZooKeeper holds: refusing
+# cannot protect it, and would refuse the way back to what runs (an upgrade
+# stopped after setup-pinot set mode chunked, before any pinot restart).
+pinot_runs_target() { # <split-manifest-dir>
+  pinot_live_images >/dev/null || return 1
+  manifest_pinot_images "$1" "$WORKDIR/img-same.list" >/dev/null || return 1
+  [ -s "$WORKDIR/img-same.list" ] && [ -s "$WORKDIR/run-pods.list" ] || return 1
+  jq -r --arg rel "$RELEASE" '(.items // [])[] | select(.kind == "StatefulSet" or .kind == null)
+      | "\(.metadata.name) \(.spec.replicas // 1)"' "$WORKDIR/img-live.json" > "$WORKDIR/img-replicas.list" 2>/dev/null \
+    || return 1
+  awk 'FILENAME == ARGV[1] { live[$1] = 1; next }
+       FILENAME == ARGV[2] { tgt[$1] = $2; if ($2 == "?") bad = 1; next }
+       FILENAME == ARGV[3] { if ($1 in live) want[$1] = $2; next }
+       { if (!($1 in tgt) || $3 == "?" || $3 != tgt[$1]) bad = 1; have[$2] = 1 }
+       END {
+         for (s in live) if (!(s in tgt)) bad = 1
+         for (s in tgt) if (!(s in live)) bad = 1
+         for (s in want) for (i = 0; i < want[s]; i++) if (!((s "-" i) in have)) bad = 1
+         exit bad
+       }' "$WORKDIR/img-live.list" "$WORKDIR/img-same.list" "$WORKDIR/img-replicas.list" "$WORKDIR/run-pods.list"
+}
+
 # Decides whether this rollback, upgrade or restart can leave pinot running
 # an image that cannot read the 4.4.1 segment layout and, if so, checks
 # ZooKeeper through every pinot controller of the release and dies -- before
@@ -2613,6 +2649,10 @@ segment_layout_check() { # <install|upgrade|rollback|restart> <from-version|""> 
   SEGMENT_LAYOUT_RERUN="$6"
   sort -V </dev/null >/dev/null 2>&1 \
     || die "sort -V unavailable; cannot tell whether $SEGMENT_LAYOUT_FROM -> $label crosses $SEGMENT_LAYOUT_VERSION (use --skip-segment-layout-check to proceed without the segment layout check)"
+  if [ "$op" != restart ] && pinot_runs_target "$dir"; then
+    info "segment layout: every pinot pod already runs the target's pinot image and every replica is up ($(awk '{ n[$3]++ } END { for (i in n) printf "%s%s (%d pod(s))", (c++ ? "; " : ""), i, n[i] }' "$WORKDIR/run-pods.list")) -- nothing changes for pinot, no check and no re-check"
+    return 0
+  fi
   # The installed version does not matter for a target below the layout
   # version (or one that cannot be ordered): an interrupted rollback leaves
   # kfuse-version at the old version while the 4.4.1 pinot still runs, and a
@@ -2621,6 +2661,11 @@ segment_layout_check() { # <install|upgrade|rollback|restart> <from-version|""> 
     why="the target ($label) is not a version x.y.z, so its pinot may be older than $SEGMENT_LAYOUT_VERSION"
   elif version_lt "$to" "$SEGMENT_LAYOUT_VERSION"; then
     why="the target $to is below $SEGMENT_LAYOUT_VERSION"
+  elif [ "$op" = restart ]; then
+    # What a restart brings is the live specs, not helm's record of them:
+    # pinot_restart_may_downgrade has found that they are not (or cannot be
+    # told to be) a >= 4.4.1 chart's own image, so compare them.
+    why="the pinot pods do not run their StatefulSets' image, and the StatefulSets do not have the own pinot image of a $SEGMENT_LAYOUT_VERSION+ chart (or it cannot be told): $(pinot_image_changes "$dir" | head -5 | paste -sd ';' - | sed 's/;/; /g')"
   else
     if [ "$op" = upgrade ]; then overrides="$(user_pinot_image_values)" || orc=$?
     else overrides="$(revision_pinot_image_values "${7:-}")" || orc=$?
@@ -3431,7 +3476,8 @@ EOF
 # them onto a pinot that cannot read the 4.4.1 layout. Not when every pinot
 # pod runs its StatefulSet's image (a restart changes no image), nor when
 # the release's revision now is a >= SEGMENT_LAYOUT_VERSION chart whose
-# values set no pinot image. Anything it cannot read counts as may.
+# values set no pinot image and whose pinot images are exactly the live
+# StatefulSets' (no drift). Anything it cannot read or tell counts as may.
 # Sets RESTART_REV (the release's revision now). Uses pinot_running_state.
 RESTART_REV=""
 pinot_restart_may_downgrade() {
@@ -3444,7 +3490,16 @@ pinot_restart_may_downgrade() {
   v="$(revision_version "$RESTART_REV")" || return 0
   if ! version_known "$v" || version_lt "$v" "$SEGMENT_LAYOUT_VERSION"; then return 0; fi
   ov="$(revision_pinot_image_values "$RESTART_REV")" || return 0
-  [ -n "$ov" ]
+  [ -z "$ov" ] || return 0
+  # The revision's own image is what a restart brings only while the live
+  # specs still have it (a 'kubectl set image' changes the spec, not helm's
+  # record): every pinot StatefulSet of the spec and of the revision, the
+  # same image, none unknown.
+  revision_pinot_images "$RESTART_REV" || return 0
+  ! awk 'NR == FNR { rev[$1] = $2; next }
+         { live[$1] = $2; if (!($1 in rev) || $2 == "?" || rev[$1] != $2) bad = 1 }
+         END { for (s in rev) if (!(s in live)) bad = 1; exit bad }' \
+      "$WORKDIR/rev-$RESTART_REV.list" "$WORKDIR/img-live.list"
 }
 
 cmd_restart() {
