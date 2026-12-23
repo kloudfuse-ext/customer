@@ -75,10 +75,13 @@
 # StatefulSets' or from what any running pinot pod runs (a pinot tag cannot
 # be ordered; after a stopped run the pods do not run the spec's image). A
 # >= 4.4.1 chart on its own pinot image is not checked, and neither is a
-# run that changes nothing for pinot: every replica of every pinot
-# StatefulSet has its pod and every pod already runs the target's image
-# (the way back from an upgrade stopped after setup-pinot set mode chunked,
-# before any pinot restart). It stops while an
+# run that changes nothing for pinot (every replica of every pinot
+# StatefulSet has its pod and every pod already runs the target's image)
+# to a >= 4.4.1 target. To a lower or unknown target in that state (the way
+# back from an upgrade stopped after setup-pinot set mode chunked, before
+# any pinot restart; or pods recreated on the old image after a stopped
+# rollback), it still scans but ignores mode chunked, and a refusal points
+# forward (to a version with chunks), not back. It stops while an
 # IdealState, ExternalView, participant CurrentState or pending message
 # names a chunk, a SEGMENTS_BUCKETED record is 'mixed', 'bucketed', or has a
 # missing or unknown state ('flat' and 'deleted' pass), or a table config
@@ -1980,6 +1983,7 @@ ZK_LS_SCHEMA='type == "array" and all(.[]; type == "string")'
 # the re-check before the first pinot pod restarts runs only then. The
 # others are for the messages.
 SEGMENT_LAYOUT_CHECKED=false
+SEGMENT_LAYOUT_ON_TARGET=false # every pinot pod already runs a < 4.4.1 target
 SEGMENT_LAYOUT_OP=""      # rollback | upgrade
 SEGMENT_LAYOUT_FROM=""    # the installed version, as a label
 SEGMENT_LAYOUT_TO=""      # the target, as a label
@@ -2650,7 +2654,25 @@ segment_layout_check() { # <install|upgrade|rollback|restart> <from-version|""> 
   sort -V </dev/null >/dev/null 2>&1 \
     || die "sort -V unavailable; cannot tell whether $SEGMENT_LAYOUT_FROM -> $label crosses $SEGMENT_LAYOUT_VERSION (use --skip-segment-layout-check to proceed without the segment layout check)"
   if [ "$op" != restart ] && pinot_runs_target "$dir"; then
-    info "segment layout: every pinot pod already runs the target's pinot image and every replica is up ($(awk '{ n[$3]++ } END { for (i in n) printf "%s%s (%d pod(s))", (c++ ? "; " : ""), i, n[i] }' "$WORKDIR/run-pods.list")) -- nothing changes for pinot, no check and no re-check"
+    local running
+    running="$(awk '{ n[$3]++ } END { for (i in n) printf "%s%s (%d pod(s))", (c++ ? "; " : ""), i, n[i] }' "$WORKDIR/run-pods.list")"
+    if version_known "$to" && ! version_lt "$to" "$SEGMENT_LAYOUT_VERSION"; then
+      info "segment layout: every pinot pod already runs the target's pinot image and every replica is up ($running) -- nothing changes for pinot, no check and no re-check"
+      return 0
+    fi
+    # A < 4.4.1 (or unknown) pinot already runs. Mode chunked cannot start a
+    # chunk while it does (pinot's upgrade gate), and the way back from an
+    # upgrade stopped after setup-pinot set it must not be refused for it.
+    # But chunks or bucketed metadata already there are segments that pinot
+    # cannot read (pods recreated on the old image after a stopped
+    # rollback): look for those, and say how to get forward.
+    SEGMENT_LAYOUT_ON_TARGET=true
+    log "Phase 0: every pinot pod already runs the target's pinot image ($running), which may be below $SEGMENT_LAYOUT_VERSION -- nothing changes for pinot, but check ZooKeeper for chunks and bucketed metadata it cannot read (mode chunked is ignored: no chunk starts while this pinot runs)"
+    if [ "$SKIP_SEGMENT_LAYOUT_CHECK" = true ]; then
+      warn "SKIPPED (--skip-segment-layout-check): chunk resources or mixed/bucketed segment metadata, if any, are segments this pinot does not see"
+      return 0
+    fi
+    segment_layout_run first
     return 0
   fi
   # The installed version does not matter for a target below the layout
@@ -2751,6 +2773,41 @@ SEGMENT_LAYOUT_RETRY_FIRST="${SEGMENT_LAYOUT_RETRY_FIRST:-60}"
 SEGMENT_LAYOUT_RETRY_RECHECK="${SEGMENT_LAYOUT_RETRY_RECHECK:-300}"
 SEGMENT_LAYOUT_RETRY_DELAY="${SEGMENT_LAYOUT_RETRY_DELAY:-5}"
 
+# The steps when pinot already runs a < 4.4.1 image and ZooKeeper holds
+# the layout (found in <found-file>): the pinot that runs cannot serve those
+# segments, so go forward to a pinot that reads them (the newest helm
+# revision of a >= 4.4.1 chart on its own pinot image, if any), then follow
+# the online steps of a refusal from there. Never a rollback to what runs:
+# the check would refuse it again.
+segment_layout_forward() { # <found-file>
+  local revs r chart v ov fr="" fv=""
+  revs="$(helm history "$RELEASE" -n "$NAMESPACE" -o json 2>/dev/null \
+    | jq -r 'sort_by(.revision) | reverse | .[] | "\(.revision) \(.chart // "")"' 2>/dev/null)" || revs=""
+  while read -r r chart; do
+    [ -n "$r" ] || continue
+    v="${chart#kfuse-}"
+    if ! version_known "$v" || version_lt "$v" "$SEGMENT_LAYOUT_VERSION"; then continue; fi
+    if ov="$(revision_pinot_image_values "$r")" && [ -z "$ov" ]; then fr="$r"; fv="$v"; break; fi
+  done <<< "$revs"
+  printf '\n' >&2
+  rb "PINOT ALREADY RUNS AN IMAGE BELOW $SEGMENT_LAYOUT_VERSION, AND ZOOKEEPER HOLDS SEGMENTS IT CANNOT READ."
+  rb "Those segments (chunk resources, bucketed metadata) are not served until a pinot that reads them runs."
+  rb "Rolling back again changes nothing. Go forward first:"
+  if [ -n "$fr" ]; then
+    rb "1. Upgrade to a version with chunks, with segmentLayout.mode legacy in your values (see the online"
+    rb "   steps of docs/segment-chunks-design.md, 'Rolling back (online)'), e.g. the chart of revision $fr:"
+    rb "       $0 upgrade <values.yaml> $fv [your usual options]"
+  else
+    rb "1. Upgrade to a version with chunks ($SEGMENT_LAYOUT_VERSION or later, on its own pinot image), with"
+    rb "   segmentLayout.mode legacy in your values ('helm history $RELEASE -n $NAMESPACE' lists the charts):"
+    rb "       $0 upgrade <values.yaml> <a $SEGMENT_LAYOUT_VERSION+ version> [your usual options]"
+  fi
+  rb "2. Once every pinot pod runs it, move the tables back to the legacy layout (the migrate API's"
+  rb "   toLegacy per table; re-run this command and its refusal lists them and the steps), then roll"
+  rb "   back with: $SEGMENT_LAYOUT_RERUN"
+  rb "More detail: docs/segment-chunks-design.md, 'Upgrade and rollback', in the pinot repo (ask Kloudfuse)."
+}
+
 # Scans every pinot cluster of the release (segment_layout_scan), retrying a
 # scan whose reads fail for up to SEGMENT_LAYOUT_RETRY_* seconds (with
 # backoff; what a failed scan found is dropped, so a finding is never lost
@@ -2791,6 +2848,15 @@ segment_layout_run() { # <first|before-restart>
     done
     cat "$found.pod" >> "$found" || die "cannot write $found: the segment layout check could not be completed -- $(segment_layout_state "$stage")"
   done
+  if [ "$SEGMENT_LAYOUT_ON_TARGET" = true ]; then
+    if ! awk '$2 != "MODE"' "$found" > "$found.nomode" || ! mv "$found.nomode" "$found"; then
+      die "cannot write $found: the segment layout check could not be completed -- $(segment_layout_state "$stage")"
+    fi
+    if [ ! -s "$found" ]; then
+      info "no chunk resources and no mixed/bucketed segment metadata ($(echo "$ctrls" | wc -l | tr -d ' ') pinot cluster(s)); mode chunked ignored -- the pinot that runs reads everything"
+      return 0
+    fi
+  fi
   if [ ! -s "$found" ]; then
     info "no chunk resources, no mixed/bucketed segment metadata, no table in mode chunked ($(echo "$ctrls" | wc -l | tr -d ' ') pinot cluster(s)) -- safe to go below $SEGMENT_LAYOUT_VERSION"
     return 0
@@ -2812,6 +2878,10 @@ segment_layout_run() { # <first|before-restart>
     warn "  $n $what, e.g. $ex"
   done
   pinot_running_state
+  if [ "$SEGMENT_LAYOUT_ON_TARGET" = true ]; then
+    segment_layout_forward "$found"
+    die "$SEGMENT_LAYOUT_OP refused: every pinot pod already runs the target's image, which cannot read the $SEGMENT_LAYOUT_VERSION segment layout that ZooKeeper holds (see above): those segments are not served now. The way out is forward, not back: see the steps above. $(segment_layout_state "$stage")"
+  fi
   segment_layout_runbook "$found"
   [ "$SEGMENT_LAYOUT_BY_IMAGE" = false ] || [ "$stage" != first ] \
     || warn "this was checked only because the target's values pin a pinot image: if you know that image reads the $SEGMENT_LAYOUT_VERSION layout (a pinot of kfuse $SEGMENT_LAYOUT_VERSION or later), --skip-segment-layout-check is safe"
