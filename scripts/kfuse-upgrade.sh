@@ -956,7 +956,7 @@ type -P curl >/dev/null || curl() {
   # The headers must be complete: a server that is going down can close early.
   head="${raw:0:65536}"
   case "$head" in *"$crlf$crlf"*) head="${head%%"$crlf$crlf"*}" ;; *) return 56 ;; esac
-  [[ "$head" =~ ^HTTP/[0-9.]+\ ([1-5][0-9][0-9])([^0-9]|$) ]] || return 56
+  [[ "$head" =~ ^HTTP/1\.[01]\ ([1-5][0-9][0-9])(\ |"${crlf%?}"|$) ]] || return 56
   code="${BASH_REMATCH[1]}"
   body="${raw:${#head}+4}"
   while IFS= read -r line; do
