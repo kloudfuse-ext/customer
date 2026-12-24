@@ -926,11 +926,13 @@ kafka_quorum_check() { # <pod>
 # over bash's /dev/tcp; an image that has curl keeps using it. Prefix it to the
 # script of a 'kubectl exec ... -- bash -c'. It covers only what this script
 # uses: -s, -f, --max-time, -X, -w and a plain http:// URL, no request body.
-# Exit codes are curl's (7 connect, 18 cut short, 22 HTTP error with -f, 28 timeout).
+# Exit codes are curl's (7 connect, 18 body cut short, 22 HTTP error with -f,
+# 28 timeout, 52 empty answer, 56 headers cut short or not HTTP).
 # shellcheck disable=SC2016
 POD_CURL_SH='
 type -P curl >/dev/null || curl() {
-  local m=GET t=30 f= w= u= h p line code len= chunked= body out= pos=0 n rc LC_ALL=C
+  local m=GET t=30 f= w= u= h p raw head line code len= chunked= body out= pos=0 n rc LC_ALL=C
+  local crlf=$(printf "\r\nx"); crlf="${crlf%x}"
   while [ $# -gt 0 ]; do
     case "$1" in
       -s) shift ;;
@@ -943,22 +945,26 @@ type -P curl >/dev/null || curl() {
     esac
   done
   h="${u%%/*}"; p="/${u#*/}"
-  { exec 3<>"/dev/tcp/${h%:*}/${h#*:}"; } 2>/dev/null || return 7
-  printf "%s %s HTTP/1.0\r\nHost: %s\r\nContent-Length: 0\r\n\r\n" "$m" "$p" "$h" >&3
-  IFS= read -r -t "$t" line <&3 || { exec 3>&-; return 28; }
-  code="${line#* }"; code="${code%% *}"; code="${code%$(printf "\r")}"
-  while IFS= read -r -t "$t" line <&3; do
-    line="${line%$(printf "\r")}"
-    [ -n "$line" ] || break
-    case "$line" in [Cc]ontent-[Ll]ength:*) len="${line#*:}"; len="${len// /}" ;;
+  # One timeout covers the whole request, as --max-time does.
+  raw="$(timeout "$t" bash -c "
+      exec 3<>\"/dev/tcp/\$1/\$2\" || exit 7
+      printf \"%s %s HTTP/1.0\\r\\nHost: %s\\r\\nContent-Length: 0\\r\\n\\r\\n\" \"\$3\" \"\$4\" \"\$1:\$2\" >&3
+      cat <&3" _ "${h%:*}" "${h#*:}" "$m" "$p" 2>/dev/null </dev/null; rc=$?; printf x; exit "$rc")"; rc=$?
+  case "$rc" in 0) ;; 124) return 28 ;; 7) return 7 ;; *) return 56 ;; esac
+  raw="${raw%x}"
+  [ -n "$raw" ] || return 52
+  # The headers must be complete: a server that is going down can close early.
+  head="${raw:0:65536}"
+  case "$head" in *"$crlf$crlf"*) head="${head%%"$crlf$crlf"*}" ;; *) return 56 ;; esac
+  [[ "$head" =~ ^HTTP/[0-9.]+\ ([1-5][0-9][0-9])([^0-9]|$) ]] || return 56
+  code="${BASH_REMATCH[1]}"
+  body="${raw:${#head}+4}"
+  while IFS= read -r line; do
+    case "$line" in
+      [Cc]ontent-[Ll]ength:*) len="${line#*:}"; len="${len//[^0-9]/}" ;;
       [Tt]ransfer-[Ee]ncoding:*chunked*) chunked=1 ;;
     esac
-  done
-  body="$(timeout "$t" cat <&3; rc=$?; printf x; exit "$rc")"; rc=$?
-  exec 3>&-
-  [ "$rc" -ne 124 ] || return 28
-  body="${body%x}"
-  [ -z "$len" ] || [ "${#body}" -eq "$len" ] || return 18
+  done <<< "$head"
   # Pinot chunks large answers even for HTTP/1.0: <hex size>CRLF<data>CRLF, ending with size 0.
   if [ -n "$chunked" ]; then
     while :; do
@@ -969,6 +975,8 @@ type -P curl >/dev/null || curl() {
       out+="${body:pos:n}"; pos=$((pos + n + 2))
     done
     body="$out"
+  elif [ -n "$len" ] && [ "${#body}" -ne "$len" ]; then
+    return 18
   fi
   if [ -n "$f" ] && [ "$code" -ge 400 ]; then return 22; fi
   printf "%s" "$body"
