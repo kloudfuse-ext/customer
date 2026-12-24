@@ -922,6 +922,68 @@ kafka_quorum_check() { # <pod>
   done
 }
 
+# Defines curl inside a pod whose image has none (the Pinot image from 4.4.1 on),
+# over bash's /dev/tcp; an image that has curl keeps using it. Prefix it to the
+# script of a 'kubectl exec ... -- bash -c'. It covers only what this script
+# uses: -s, -f, --max-time, -X, -w and a plain http:// URL, no request body.
+# Exit codes are curl's (7 connect, 18 body cut short, 22 HTTP error with -f,
+# 28 timeout, 52 empty answer, 56 headers cut short or not HTTP).
+# shellcheck disable=SC2016
+POD_CURL_SH='
+type -P curl >/dev/null || curl() {
+  local m=GET t=30 f= w= u= h p raw head line code len= chunked= body out= pos=0 n rc LC_ALL=C
+  local crlf=$(printf "\r\nx"); crlf="${crlf%x}"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -s) shift ;;
+      -f|-sf) f=1; shift ;;
+      --max-time) t="$2"; shift 2 ;;
+      -X) m="$2"; shift 2 ;;
+      -w) w="$2"; shift 2 ;;
+      http://*) u="${1#http://}"; shift ;;
+      *) echo "curl stand-in: unsupported option $1" >&2; return 2 ;;
+    esac
+  done
+  h="${u%%/*}"; p="/${u#*/}"
+  # One timeout covers the whole request, as --max-time does.
+  raw="$(timeout "$t" bash -c "
+      exec 3<>\"/dev/tcp/\$1/\$2\" || exit 7
+      printf \"%s %s HTTP/1.0\\r\\nHost: %s\\r\\nContent-Length: 0\\r\\n\\r\\n\" \"\$3\" \"\$4\" \"\$1:\$2\" >&3
+      cat <&3" _ "${h%:*}" "${h#*:}" "$m" "$p" 2>/dev/null </dev/null; rc=$?; printf x; exit "$rc")"; rc=$?
+  case "$rc" in 0) ;; 124) return 28 ;; 7) return 7 ;; *) return 56 ;; esac
+  raw="${raw%x}"
+  [ -n "$raw" ] || return 52
+  # The headers must be complete: a server that is going down can close early.
+  head="${raw:0:65536}"
+  case "$head" in *"$crlf$crlf"*) head="${head%%"$crlf$crlf"*}" ;; *) return 56 ;; esac
+  [[ "$head" =~ ^HTTP/1\.[01]\ ([1-5][0-9][0-9])(\ |"${crlf%?}"|$) ]] || return 56
+  code="${BASH_REMATCH[1]}"
+  body="${raw:${#head}+4}"
+  while IFS= read -r line; do
+    case "$line" in
+      [Cc]ontent-[Ll]ength:*) len="${line#*:}"; len="${len//[^0-9]/}" ;;
+      [Tt]ransfer-[Ee]ncoding:*chunked*) chunked=1 ;;
+    esac
+  done <<< "$head"
+  # Pinot chunks large answers even for HTTP/1.0: <hex size>CRLF<data>CRLF, ending with size 0.
+  if [ -n "$chunked" ]; then
+    while :; do
+      line="${body:pos:20}"; line="${line%%[^0-9A-Fa-f]*}"
+      [ -n "$line" ] || return 18
+      n=$((16#$line)); [ "$n" -gt 0 ] || break
+      pos=$((pos + ${#line} + 2)); [ $((pos + n)) -le "${#body}" ] || return 18
+      out+="${body:pos:n}"; pos=$((pos + n + 2))
+    done
+    body="$out"
+  elif [ -n "$len" ] && [ "${#body}" -ne "$len" ]; then
+    return 18
+  fi
+  if [ -n "$f" ] && [ "$code" -ge 400 ]; then return 22; fi
+  printf "%s" "$body"
+  [ -z "$w" ] || printf "${w//"%{http_code}"/$code}"
+}
+'
+
 # Pinot health endpoints, checked in-pod. Needed because the kfuse chart
 # disables the pinot readiness probes by default (server/broker), so pod
 # Ready only proves the container started. Ports are the pinot chart
@@ -931,7 +993,8 @@ pinot_health() { # <pod> <url-path-with-port> [timeout-sec, default POD_TIMEOUT]
   start=$(date +%s)
   flag="--pod-timeout"; [ "$timeout" = "$POD_TIMEOUT" ] || flag="--server-health-timeout"
   while :; do
-    kubectl -n "$NAMESPACE" exec --request-timeout=60s "$pod" -- curl -sf --max-time 5 "http://localhost:$url" >/dev/null 2>&1 \
+    kubectl -n "$NAMESPACE" exec --request-timeout=60s "$pod" -- \
+        bash -c "$POD_CURL_SH"'curl "$@"' _ -sf --max-time 5 "http://localhost:$url" >/dev/null 2>&1 \
       && { info "$pod: healthy ($url) after $(( $(date +%s) - start ))s"; return 0; }
     tries=$((tries + 1))
     [ "$tries" -eq 1 ] && info "waiting for $pod health ($url, up to ${timeout}s)..."
@@ -1425,7 +1488,8 @@ ROLLUP_PAUSE_TIMEOUT=600
 
 pinot_api() { # <controller-pod> <GET|POST> <path> [max-seconds, default 30]
   local t="${4:-30}"
-  kubectl -n "$NAMESPACE" exec --request-timeout="$((t + 30))s" "$1" -- curl -sf --max-time "$t" -X "$2" "http://localhost:9000$3"
+  kubectl -n "$NAMESPACE" exec --request-timeout="$((t + 30))s" "$1" -- \
+    bash -c "$POD_CURL_SH"'curl "$@"' _ -sf --max-time "$t" -X "$2" "http://localhost:9000$3"
 }
 
 # Prints "<pauseFlag> <reasonCode> <comment>" for ROLLUP_TABLE; fails if
@@ -2406,7 +2470,7 @@ zk_batch() { # <controller-pod> <requests> <dir>
       || { echo "cannot write $dir/batch.req" >&2; return 1; }
     # shellcheck disable=SC2016
     kubectl -n "$NAMESPACE" exec -i --request-timeout="$((n * ZK_READ_TIMEOUT + 30))s" "$pod" -- \
-        env T="$ZK_READ_TIMEOUT" sh -c '
+        env T="$ZK_READ_TIMEOUT" bash -c "$POD_CURL_SH"'
       n=0
       while IFS= read -r req; do
         n=$((n + 1))
