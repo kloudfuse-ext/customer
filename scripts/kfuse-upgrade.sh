@@ -106,11 +106,6 @@
 # turns on untracked segment deletion (with it, an old controller deletes the
 # deep-store files of live segments whose metadata is bucketed). A fresh
 # install is not checked.
-# The same check refuses while a pinot cluster's config says
-# pinot.objectstore.suffixedLayoutUsed=true: 4.4.1 may put a segment's
-# object-store files in <segment>.objectstore/, which a < 4.4.1 server does
-# not look in. Move every stream back to Server disk first (the refusal says
-# how); the flag stays set, so then pass --skip-objectstore-layout-check.
 #
 # 4.4.1 licensing: the customer's secret kfuse-image-pull-credentials is checked
 # (and, for a 4.4.1+ target, its image pull secret must download the chart) before
@@ -218,14 +213,6 @@
 #                         ALLOW_UNTRACKED_SEGMENT_DELETION=true in the
 #                         environment overrides, once no table's metadata is
 #                         mixed or bucketed.
-#   --skip-objectstore-layout-check
-#                         (rollback, upgrade, restart, zk-check) Don't refuse for
-#                         pinot.objectstore.suffixedLayoutUsed=true in a pinot
-#                         cluster's config. The flag is set before the first
-#                         segment gets the 4.4.1 <segment>.objectstore/ layout
-#                         and is never cleared: pass this once every stream is
-#                         back on Server disk (no segment in Object store or
-#                         Both), and only then.
 #   --dry-run            (upgrade) check the secret, print the secret step, and
 #                         diff against the live release; no changes made.
 #                         The diff renders with global.disableLookupValidations=true,
@@ -324,7 +311,6 @@ DRY_RUN=false
 SKIP_ROLLUP_FLUSH=false
 SKIP_ROLLUP_TOPIC_RESET=false
 SKIP_SEGMENT_LAYOUT_CHECK=false
-SKIP_OBJECTSTORE_LAYOUT_CHECK=false
 KAFKA_COMMAND_CONFIG=""
 
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/kfuse-upgrade.XXXXXX")"
@@ -435,7 +421,6 @@ while [ $# -gt 0 ]; do
     --skip-rollup-flush) SKIP_ROLLUP_FLUSH=true; shift ;;
     --skip-rollup-topic-reset) SKIP_ROLLUP_TOPIC_RESET=true; shift ;;
     --skip-segment-layout-check) SKIP_SEGMENT_LAYOUT_CHECK=true; shift ;;
-    --skip-objectstore-layout-check) SKIP_OBJECTSTORE_LAYOUT_CHECK=true; shift ;;
     --kafka-command-config) KAFKA_COMMAND_CONFIG="$2"; shift 2 ;;
     -h|--help) usage 0 ;;
     -*) die "unknown option: $1" ;;
@@ -2064,11 +2049,6 @@ post_helm_transformer_check() {
 # table whose config says segmentLayout.mode chunked (the chart's default):
 # its next commit, before the old controllers are up, may start a chunk.
 SEGMENT_LAYOUT_VERSION="4.4.1"
-# The pinot cluster config (CONFIGS/CLUSTER/<cluster>, a simpleField) that a
-# 4.4.1 controller sets before the first segment's object-store files go to
-# <segment>.objectstore/ (incubator-pinot docs/objectstore-companion-layout.md),
-# and never clears. A < 4.4.1 server looks for them in <segment>/ only.
-OBJECTSTORE_LAYOUT_FLAG="pinot.objectstore.suffixedLayoutUsed"
 SEGMENT_CHUNK_RE='_(REALTIME|OFFLINE)__[0-9]+$'
 ZK_BATCH=100              # znode reads per 'kubectl exec'
 ZK_READ_TIMEOUT=30        # seconds per znode read
@@ -2516,40 +2496,6 @@ segment_layout_runbook() { # <found-file>
   rb "More detail: docs/segment-chunks-design.md, 'Upgrade and rollback', in the pinot repo (ask Kloudfuse)."
 }
 
-# The steps when a pinot cluster's config has OBJECTSTORE_LAYOUT_FLAG (the
-# OBJECTSTORE lines of <found-file>): move every object-store segment back to
-# Server disk with the cluster up, then go on past the flag, which stays.
-# Mirrors "Upgrade, the gate and rollback" of
-# docs/objectstore-companion-layout.md in the pinot repo.
-objectstore_layout_runbook() { # <found-file>
-  local f="$1" ns="$NAMESPACE" clusters
-  clusters="$(awk '$2 == "OBJECTSTORE" { p = $1; sub(/-[0-9]+$/, "", p); print $4 " (" p ")" }' "$f" | sort -u \
-    | paste -sd ';' - | sed 's/;/, /g')"
-  printf '\n' >&2
-  rb "BEFORE ROLLING PINOT BACK BELOW $SEGMENT_LAYOUT_VERSION, MOVE EVERY OBJECT-STORE SEGMENT BACK TO SERVER DISK."
-  rb "Pinot clusters whose config has $OBJECTSTORE_LAYOUT_FLAG=true: $clusters"
-  rb "$SEGMENT_LAYOUT_VERSION may keep a segment's object-store files in <segment>.objectstore/ (always on Azure"
-  rb "Data Lake, HDFS or a local deep store); a < $SEGMENT_LAYOUT_VERSION server looks in <segment>/ only, and"
-  rb "fails to load those segments."
-  rb ""
-  rb "1. With the cluster up on the current version, set the target of every stream to Server disk on the"
-  rb "   Tiered Storage page of the UI (or, per table, run an adhoc revert on the table's lead controller):"
-  rb "       kubectl -n $ns exec <controller pod> -- curl -s 'http://localhost:9000/leader/tables/<table>_REALTIME'"
-  rb "       kubectl -n $ns exec <its lead controller pod> -- curl -s -X POST 'http://localhost:9000/tasks/execute' \\"
-  rb "         -H 'Content-Type: application/json' -d '{\"taskType\": \"ObjectStoreConversionTask\","
-  rb "         \"tableName\": \"<table>_REALTIME\", \"taskConfigs\": {\"mode\": \"revert\"}}'"
-  rb "   (an adhoc run creates at most 50 tasks: repeat it until nothing is left)."
-  rb "2. Wait until the Tiered Storage page shows no segment in Object store or Both for any stream, and no"
-  rb "   conversion task runs. Segments converted before $SEGMENT_LAYOUT_VERSION are readable by the old version"
-  rb "   too, but this check cannot tell them apart: move them all."
-  rb "3. The flag stays set (nothing clears it). Re-run with --skip-objectstore-layout-check:"
-  rb "       $SEGMENT_LAYOUT_RERUN --skip-objectstore-layout-check"
-  rb "   Pass it only after step 2: a segment still in the object store when the old version starts is not"
-  rb "   served."
-  rb ""
-  rb "More detail: docs/objectstore-companion-layout.md, 'Upgrade, the gate and rollback', in the pinot repo (ask Kloudfuse)."
-}
-
 # Reads znodes through the controller's /zk API, ZK_BATCH per 'kubectl exec'
 # (curl inside the controller pod, like pinot_api). <requests> holds one API
 # path per line (/zk/ls?path=<url-encoded>). For request i (from 1) it
@@ -2702,9 +2648,6 @@ segment_layout_scan() ( # <controller-pod> <found-file>
   for t in $configs; do
     put "$dir/b.paths" "get /$c/PROPERTYSTORE/CONFIGS/TABLE/$t" && put "$dir/b.meta" "config $t" || exit 1
   done
-  if [ "$SKIP_OBJECTSTORE_LAYOUT_CHECK" != true ]; then
-    put "$dir/b.paths" "get /$c/CONFIGS/CLUSTER/$c" && put "$dir/b.meta" "cluster $c" || exit 1
-  fi
   jq -Rr 'capture("^(?<e>[^ ]+) (?<p>.*)$") | "/zk/\(.e)?path=" + (.p | @uri)' "$dir/b.paths" > "$dir/b.req" \
     || { echo "cannot write $dir/b.req" >&2; exit 1; }
   info "$pod: $(echo "$instances" | wc -l | tr -d ' ') instance(s): reading their CURRENTSTATES and MESSAGES; $(echo "$tables" | grep -c . || true) SEGMENTS_BUCKETED record(s); $(echo "$configs" | grep -c . || true) table config(s)"
@@ -2747,13 +2690,6 @@ segment_layout_scan() ( # <controller-pod> <found-file>
           '(.simpleFields.metadata // "{}" | fromjson | (.customConfigs // {})["segmentLayout.mode"])
            | if . == null then "legacy" elif type == "string" then (gsub("^\\s+|\\s+$"; "") | ascii_downcase) else "other" end' gone_ok)" || exit 1
         [ "$mode" != chunked ] || put "$found" "$pod MODE chunked $x" || exit 1 ;;
-      cluster)
-        # OBJECTSTORE_LAYOUT_FLAG, trimmed and lower-cased (pinot's boolean
-        # parse). The cluster config always exists: a 404 fails the check.
-        used="$(zk_response "$dir/b" "$n" "/$c/CONFIGS/CLUSTER/$x" \
-          'type == "object" and ((.simpleFields // {}) | type == "object")' \
-          '(.simpleFields // {})["'"$OBJECTSTORE_LAYOUT_FLAG"'"] | if . == null then "" else (tostring | gsub("^\\s+|\\s+$"; "") | ascii_downcase) end')" || exit 1
-        [ "$used" != true ] || put "$found" "$pod OBJECTSTORE $OBJECTSTORE_LAYOUT_FLAG $x" || exit 1 ;;
     esac
   done < "$dir/b.meta"
 
@@ -2890,7 +2826,7 @@ segment_layout_check() { # <install|upgrade|rollback|restart> <from-version|""> 
     if [ -n "$SEGMENT_LAYOUT_UNTRACKED" ] && [ "${ALLOW_UNTRACKED_SEGMENT_DELETION:-}" != true ]; then
       die "$SEGMENT_LAYOUT_OP refused: --skip-segment-layout-check skips the check for bucketed segment metadata, and the target's controller config turns on untracked segment deletion ($SEGMENT_LAYOUT_UNTRACKED): a < $SEGMENT_LAYOUT_VERSION controller with it on deletes the deep-store files of live segments whose metadata is in a bucket. To proceed, $(untracked_deletion_fix). If you have checked that no table's metadata is mixed or bucketed (every SEGMENTS_BUCKETED record flat or deleted), ALLOW_UNTRACKED_SEGMENT_DELETION=true overrides. $(segment_layout_state first)"
     fi
-    warn "SKIPPED (--skip-segment-layout-check): if any table still has chunk resources, mixed/bucketed segment metadata or segmentLayout.mode chunked, a < $SEGMENT_LAYOUT_VERSION pinot will not see those segments; nor are segments still in the object store in the $SEGMENT_LAYOUT_VERSION <segment>.objectstore/ layout ($OBJECTSTORE_LAYOUT_FLAG; 'zk-check' reads it) checked for"
+    warn "SKIPPED (--skip-segment-layout-check): if any table still has chunk resources, mixed/bucketed segment metadata or segmentLayout.mode chunked, a < $SEGMENT_LAYOUT_VERSION pinot will not see those segments"
     [ -z "$SEGMENT_LAYOUT_UNTRACKED" ] \
       || warn "ALLOW_UNTRACKED_SEGMENT_DELETION=true: the target's controllers delete untracked deep-store files ($SEGMENT_LAYOUT_UNTRACKED); a segment whose metadata is in a bucket counts as untracked to them"
     return 0
@@ -3041,11 +2977,11 @@ segment_layout_run() { # <first|before-restart>
     fi
   fi
   if [ ! -s "$found" ]; then
-    info "no chunk resources, no mixed/bucketed segment metadata, no table in mode chunked, $([ "$SKIP_OBJECTSTORE_LAYOUT_CHECK" = true ] && echo "$OBJECTSTORE_LAYOUT_FLAG not checked (--skip-objectstore-layout-check)" || echo "no $OBJECTSTORE_LAYOUT_FLAG") ($(echo "$ctrls" | wc -l | tr -d ' ') pinot cluster(s)) -- safe to go below $SEGMENT_LAYOUT_VERSION"
+    info "no chunk resources, no mixed/bucketed segment metadata, no table in mode chunked ($(echo "$ctrls" | wc -l | tr -d ' ') pinot cluster(s)) -- safe to go below $SEGMENT_LAYOUT_VERSION"
     return 0
   fi
   warn "ZooKeeper holds the pinot $SEGMENT_LAYOUT_VERSION segment layout, which a < $SEGMENT_LAYOUT_VERSION pinot cannot read:"
-  for kind in IDEALSTATE EXTERNALVIEW CURRENTSTATE MESSAGE SEGMENTS_BUCKETED MODE OBJECTSTORE; do
+  for kind in IDEALSTATE EXTERNALVIEW CURRENTSTATE MESSAGE SEGMENTS_BUCKETED MODE; do
     n="$(awk -v k="$kind" '$2 == k' "$found" | wc -l | tr -d ' ')"
     [ "$n" -gt 0 ] || continue
     case "$kind" in
@@ -3055,7 +2991,6 @@ segment_layout_run() { # <first|before-restart>
       MESSAGE)           what="pending message(s) for a chunk" ;;
       SEGMENTS_BUCKETED) what="SEGMENTS_BUCKETED record(s) mixed, bucketed, or of missing/unknown state" ;;
       MODE)              what="table(s) with segmentLayout.mode chunked (a commit can start a chunk)" ;;
-      OBJECTSTORE)       what="pinot cluster(s) whose segments may have their object-store files in <segment>.objectstore/" ;;
     esac
     ex="$(awk -v k="$kind" '$2 == k { print $4 ($3 == "-" ? "" : " (" $3 ")") " on " $1 }' "$found" \
       | sort -u | head -5 | paste -sd ';' - | sed 's/;/; /g')"
@@ -3069,10 +3004,7 @@ segment_layout_run() { # <first|before-restart>
     segment_layout_forward "$found"
     die "$SEGMENT_LAYOUT_OP refused: every pinot pod already runs the target's image, which cannot read the $SEGMENT_LAYOUT_VERSION segment layout that ZooKeeper holds (see above): those segments are not served now. The way out is forward, not back: see the steps above. $(segment_layout_state "$stage")"
   fi
-  # The chunk/bucket steps for those findings, the object-store steps for
-  # OBJECTSTORE ones.
-  ! awk '$2 != "OBJECTSTORE" { f = 1 } END { exit !f }' "$found" || segment_layout_runbook "$found"
-  ! awk '$2 == "OBJECTSTORE" { f = 1 } END { exit !f }' "$found" || objectstore_layout_runbook "$found"
+  segment_layout_runbook "$found"
   [ "$SEGMENT_LAYOUT_BY_IMAGE" = false ] || [ "$stage" != first ] \
     || warn "this was checked only because the target's values pin a pinot image: if you know that image reads the $SEGMENT_LAYOUT_VERSION layout (a pinot of kfuse $SEGMENT_LAYOUT_VERSION or later), --skip-segment-layout-check is safe"
   pinot_running_advice
@@ -4018,12 +3950,6 @@ zk_check_cluster() ( # <zk-pod> <root> <cluster>
       || exit 1
     case "$state" in flat|deleted) ;; *) found+="$t SEGMENTS_BUCKETED $state"$'\n' ;; esac
   done
-  if [ "$SKIP_OBJECTSTORE_LAYOUT_CHECK" != true ]; then
-    used=$(zk_read "/$C/CONFIGS/CLUSTER/$3" 'type == "object" and ((.simpleFields // {}) | type == "object")' \
-      '(.simpleFields // {})["'"$OBJECTSTORE_LAYOUT_FLAG"'"] | if . == null then "" else (tostring | gsub("^\\s+|\\s+$"; "") | ascii_downcase) end') \
-      || exit 1
-    [ "$used" != true ] || found+="$3 OBJECTSTORE $OBJECTSTORE_LAYOUT_FLAG=true (move every stream to Server disk first)"$'\n'
-  fi
   found=$(grep -v '^$' <<<"$found" || true)
   if [ -n "$found" ]; then echo "$found"; exit 2; fi
   echo "OK: nothing names a chunk and no metadata is in buckets"
