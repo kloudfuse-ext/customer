@@ -2097,13 +2097,14 @@ SEGMENT_LAYOUT_UNTRACKED=""
 # config keys ignore case, as does its boolean parse.
 untracked_deletion_on() { # <split-manifest-dir>
   local f
-  for f in "$1"/ConfigMap.*.yaml; do
-    [ -e "$f" ] || continue
+  # set -f is on: list the ConfigMaps with find, not a glob. Sorted, so the
+  # one named is the same on every run.
+  while IFS= read -r f; do
     if grep -q -i -E '^[[:space:]]*(pinot\.)?controller\.retentionManager\.untrackedSegmentDeletionEnabled[[:space:]]*[=:][[:space:]]*true[[:space:]]*$' "$f"; then
       basename "$f" .yaml
       return 0
     fi
-  done
+  done < <(find "$1" -maxdepth 1 -type f -name 'ConfigMap.*.yaml' 2>/dev/null | LC_ALL=C sort)
   return 1
 }
 
