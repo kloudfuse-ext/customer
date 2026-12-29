@@ -102,7 +102,10 @@
 # table, then a rollback to an explicit revision; offline:
 # CollapseSegmentChunks with pinot down, then 'zk-check', which makes the
 # same reads with zkCli in the ZooKeeper pod, before the rollback).
-# --skip-segment-layout-check skips it. A fresh install is not checked.
+# --skip-segment-layout-check skips it, unless the target's controller config
+# turns on untracked segment deletion (with it, an old controller deletes the
+# deep-store files of live segments whose metadata is bucketed). A fresh
+# install is not checked.
 #
 # 4.4.1 licensing: the customer's secret kfuse-image-pull-credentials is checked
 # (and, for a 4.4.1+ target, its image pull secret must download the chart) before
@@ -202,8 +205,15 @@
 #                         Unsafe: a < 4.4.1 pinot cannot see the segments
 #                         they hold. For the offline way back (pinot scaled
 #                         down, so the check cannot run), or a target whose
-#                         pinot image you know reads the 4.4.1 layout
-#   --dry-run             (upgrade) check the secret, print the secret step, and
+#                         pinot image you know reads the 4.4.1 layout.
+#                         Refused when the target's controller config sets
+#                         controller.retentionManager.untrackedSegmentDeletionEnabled=true:
+#                         a < 4.4.1 controller with it on deletes the deep-store
+#                         files of live segments whose metadata is bucketed.
+#                         ALLOW_UNTRACKED_SEGMENT_DELETION=true in the
+#                         environment overrides, once no table's metadata is
+#                         mixed or bucketed.
+#   --dry-run            (upgrade) check the secret, print the secret step, and
 #                         diff against the live release; no changes made.
 #                         The diff renders with global.disableLookupValidations=true,
 #                         which also skips the chart's other lookup checks.
@@ -2053,6 +2063,34 @@ SEGMENT_LAYOUT_FROM=""    # the installed version, as a label
 SEGMENT_LAYOUT_TO=""      # the target, as a label
 SEGMENT_LAYOUT_RERUN=""   # the command that retries this run
 SEGMENT_LAYOUT_BY_IMAGE=false  # checked only because the pinot image changes
+# The target's ConfigMap that turns on untracked deep-store deletion, if any
+# (untracked_deletion_on); empty when none does.
+SEGMENT_LAYOUT_UNTRACKED=""
+
+# Prints the first ConfigMap of the split manifest <dir> that sets
+# controller.retentionManager.untrackedSegmentDeletionEnabled=true (in the
+# controller's config, e.g. through controller.extra.configs; off by default,
+# and the chart does not set it), and returns 1 when none does. With it on, a
+# < 4.4.1 controller's retention takes a segment whose metadata is in a
+# bucket for one without metadata (it lists only the flat parent) and deletes
+# its deep-store file once past retention: a live segment's file. Pinot's
+# config keys ignore case, as does its boolean parse.
+untracked_deletion_on() { # <split-manifest-dir>
+  local f
+  for f in "$1"/ConfigMap.*.yaml; do
+    [ -e "$f" ] || continue
+    if grep -q -i -E '^[[:space:]]*(pinot\.)?controller\.retentionManager\.untrackedSegmentDeletionEnabled[[:space:]]*[=:][[:space:]]*true[[:space:]]*$' "$f"; then
+      basename "$f" .yaml
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The fix, for a message: where the setting comes from, and what to change.
+untracked_deletion_fix() {
+  echo "remove controller.retentionManager.untrackedSegmentDeletionEnabled=true from the target's controller config (${SEGMENT_LAYOUT_UNTRACKED}; it comes from pinot.controller.extra.configs in the values), or set it to false: for a rollback to a helm revision, upgrade to that revision's chart with values that do not set it instead"
+}
 
 # True if <version> is a release version: major.minor.patch in digits, then
 # nothing or a -prerelease / +build suffix. Anything else (main, v4.4.0,
@@ -2386,8 +2424,14 @@ segment_layout_runbook() { # <found-file>
     rb "5. Re-run this upgrade (its target is a chart version, which step 1 does not change):"
     rb "       $SEGMENT_LAYOUT_RERUN"
   fi
-  rb "   Before rolling back while a table was mixed or bucketed: make sure the target's controller config"
-  rb "   does not set controller.retentionManager.untrackedSegmentDeletionEnabled=true (off by default)."
+  if [ -n "$SEGMENT_LAYOUT_UNTRACKED" ]; then
+    rb "   THE TARGET'S CONTROLLER CONFIG TURNS ON UNTRACKED SEGMENT DELETION ($SEGMENT_LAYOUT_UNTRACKED). Turn it off"
+    rb "   first: $(untracked_deletion_fix). An old controller with it on deletes the deep-store"
+    rb "   files of live segments whose metadata is still in a bucket."
+  else
+    rb "   Before rolling back while a table was mixed or bucketed: make sure the target's controller config"
+    rb "   does not set controller.retentionManager.untrackedSegmentDeletionEnabled=true (off by default)."
+  fi
   rb ""
   rb "OFFLINE (worst case: the migrate API cannot run, or the old image is already deployed; not for a"
   rb "table too big for one IdealState znode). pinot-admin runs in a pod with the image WITH chunks"
@@ -2715,6 +2759,7 @@ segment_layout_check() { # <install|upgrade|rollback|restart> <from-version|""> 
   [ "$op" != install ] || return 0
   SEGMENT_LAYOUT_OP="$op"; SEGMENT_LAYOUT_FROM="${from:-unknown version}"; SEGMENT_LAYOUT_TO="$label"
   SEGMENT_LAYOUT_RERUN="$6"
+  SEGMENT_LAYOUT_UNTRACKED="$(untracked_deletion_on "$dir")" || SEGMENT_LAYOUT_UNTRACKED=""
   sort -V </dev/null >/dev/null 2>&1 \
     || die "sort -V unavailable; cannot tell whether $SEGMENT_LAYOUT_FROM -> $label crosses $SEGMENT_LAYOUT_VERSION (use --skip-segment-layout-check to proceed without the segment layout check)"
   if [ "$op" != restart ] && pinot_runs_target "$dir"; then
@@ -2734,6 +2779,8 @@ segment_layout_check() { # <install|upgrade|rollback|restart> <from-version|""> 
     log "Phase 0: every pinot pod already runs the target's pinot image ($running), which may be below $SEGMENT_LAYOUT_VERSION -- nothing changes for pinot, but check ZooKeeper for chunks and bucketed metadata it cannot read (mode chunked is ignored: no chunk starts while this pinot runs)"
     if [ "$SKIP_SEGMENT_LAYOUT_CHECK" = true ]; then
       warn "SKIPPED (--skip-segment-layout-check): chunk resources or mixed/bucketed segment metadata, if any, are segments this pinot does not see"
+      [ -z "$SEGMENT_LAYOUT_UNTRACKED" ] \
+        || warn "the controllers that run turn on untracked segment deletion ($SEGMENT_LAYOUT_UNTRACKED): if any table's metadata is mixed or bucketed, their retention deletes the deep-store files of live segments. Turn it off now: $(untracked_deletion_fix)"
       return 0
     fi
     segment_layout_run first
@@ -2773,7 +2820,14 @@ segment_layout_check() { # <install|upgrade|rollback|restart> <from-version|""> 
   fi
   log "Phase 0: $why -- check ZooKeeper for the pinot $SEGMENT_LAYOUT_VERSION segment layout first"
   if [ "$SKIP_SEGMENT_LAYOUT_CHECK" = true ]; then
+    # The skip says the layout was checked by hand; a mistake in that check
+    # costs unserved segments, and with untracked deletion on, their files.
+    if [ -n "$SEGMENT_LAYOUT_UNTRACKED" ] && [ "${ALLOW_UNTRACKED_SEGMENT_DELETION:-}" != true ]; then
+      die "$SEGMENT_LAYOUT_OP refused: --skip-segment-layout-check skips the check for bucketed segment metadata, and the target's controller config turns on untracked segment deletion ($SEGMENT_LAYOUT_UNTRACKED): a < $SEGMENT_LAYOUT_VERSION controller with it on deletes the deep-store files of live segments whose metadata is in a bucket. To proceed, $(untracked_deletion_fix). If you have checked that no table's metadata is mixed or bucketed (every SEGMENTS_BUCKETED record flat or deleted), ALLOW_UNTRACKED_SEGMENT_DELETION=true overrides. $(segment_layout_state first)"
+    fi
     warn "SKIPPED (--skip-segment-layout-check): if any table still has chunk resources, mixed/bucketed segment metadata or segmentLayout.mode chunked, a < $SEGMENT_LAYOUT_VERSION pinot will not see those segments"
+    [ -z "$SEGMENT_LAYOUT_UNTRACKED" ] \
+      || warn "ALLOW_UNTRACKED_SEGMENT_DELETION=true: the target's controllers delete untracked deep-store files ($SEGMENT_LAYOUT_UNTRACKED); a segment whose metadata is in a bucket counts as untracked to them"
     return 0
   fi
   segment_layout_run first
@@ -2943,6 +2997,9 @@ segment_layout_run() { # <first|before-restart>
   done
   pinot_running_state
   if [ "$SEGMENT_LAYOUT_ON_TARGET" = true ]; then
+    if [ -n "$SEGMENT_LAYOUT_UNTRACKED" ] && awk '$2 == "SEGMENTS_BUCKETED" { f = 1 } END { exit !f }' "$found"; then
+      warn "URGENT: the controllers that run turn on untracked segment deletion ($SEGMENT_LAYOUT_UNTRACKED), and ZooKeeper holds bucketed segment metadata: their retention deletes the deep-store files of those live segments once past retention. Turn it off before anything else: $(untracked_deletion_fix)"
+    fi
     segment_layout_forward "$found"
     die "$SEGMENT_LAYOUT_OP refused: every pinot pod already runs the target's image, which cannot read the $SEGMENT_LAYOUT_VERSION segment layout that ZooKeeper holds (see above): those segments are not served now. The way out is forward, not back: see the steps above. $(segment_layout_state "$stage")"
   fi
