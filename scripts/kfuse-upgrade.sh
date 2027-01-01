@@ -3112,9 +3112,18 @@ pack_census_scan() ( # <controller-pod> <found-file>
       # key before the first pack.
       code="$(pinot_api_http "$pod" GET /cluster/configs 30 "$dir/configs.json")" || exit 1
       [ "$code" = 200 ] || { echo "/cluster/configs: HTTP $code: $(snippet "$dir/configs.json")" >&2; exit 1; }
-      used="$(jq -er --arg k "$PACK_USED_KEY" 'select(type == "object") | (.[$k] // "") | tostring | ascii_downcase == "true" | tostring' \
-        "$dir/configs.json" 2>/dev/null)" \
+      # Only an absent key, false or "false" (any case) is false; true or
+      # "true" (any case) is true. Anything else fails the read: pinot reads
+      # the key with Boolean.parseBoolean, but a value this script does not
+      # expect is not proof that no pack was written.
+      used="$(jq -er --arg k "$PACK_USED_KEY" 'select(type == "object")
+          | if has($k) | not then "false"
+            elif (.[$k] | type) == "boolean" then (.[$k] | tostring)
+            elif (.[$k] | type == "string" and (ascii_downcase == "true" or ascii_downcase == "false")) then (.[$k] | ascii_downcase)
+            else "bad" end' "$dir/configs.json" 2>/dev/null)" \
         || { echo "/cluster/configs: not the JSON expected: $(snippet "$dir/configs.json")" >&2; exit 1; }
+      [ "$used" != bad ] \
+        || { echo "/cluster/configs: $PACK_USED_KEY is neither true nor false: $(jq -c --arg k "$PACK_USED_KEY" '.[$k]' "$dir/configs.json" | head -c 200)" >&2; exit 1; }
       if [ "$used" = true ]; then
         info "$pod: this controller predates the segment format census, and the cluster config says packs were written ($PACK_USED_KEY=true)"
         put "$pod USED - - -" || exit 1
@@ -3132,27 +3141,45 @@ pack_census_scan() ( # <controller-pod> <found-file>
     exit 0
   fi
   [ "$writes" != true ] || put "$pod WRITES - - -" || exit 1
-  info "$pod: counting tar and pack segments (the census reads every segment's ZK metadata; up to ${PACK_CENSUS_TIMEOUT}s)"
-  code="$(pinot_api_http "$pod" GET /cluster/segmentFormat/census "$PACK_CENSUS_TIMEOUT" "$dir/census.json")" || exit 1
-  [ "$code" = 200 ] || { echo "/cluster/segmentFormat/census: HTTP $code: $(snippet "$dir/census.json")" >&2; exit 1; }
-  # -s: an empty body is [] (length 0), not a pass; truncated JSON fails to parse.
-  jq -se 'length == 1 and (.[0] | type == "object" and (.used | type == "boolean")
-            and (.hasNonTar | type == "boolean") and (.complete | type == "boolean")
-            and (.tables | type == "array" and all(.[]; type == "object" and (.table | type == "string")
-              and (has("error") or ((.packs | type == "number") and (.unknown | type == "number"))))))' \
-      "$dir/census.json" >/dev/null 2>&1 \
-    || { echo "/cluster/segmentFormat/census: not the JSON expected: $(snippet "$dir/census.json")" >&2; exit 1; }
-  if ! jq -e '.complete' "$dir/census.json" >/dev/null; then
-    echo "/cluster/segmentFormat/census could not count every table: $(jq -r '[.tables[] | select(has("error")) | "\(.table) (\(.error))"] | .[:5] | join("; ")' "$dir/census.json" | head -c 400)" >&2
-    exit 1
+  # The census, in a subshell of its own: with writes enabled the finding
+  # above stands whatever it gives (a finding is never retried), and it only
+  # adds the tables; with writes disabled its failure fails the read.
+  rc=0
+  (
+    info "$pod: counting tar and pack segments (the census reads every segment's ZK metadata; up to ${PACK_CENSUS_TIMEOUT}s)"
+    code="$(pinot_api_http "$pod" GET /cluster/segmentFormat/census "$PACK_CENSUS_TIMEOUT" "$dir/census.json")" || exit 1
+    [ "$code" = 200 ] || { echo "/cluster/segmentFormat/census: HTTP $code: $(snippet "$dir/census.json")" >&2; exit 1; }
+    # -s: an empty body is [] (length 0), not a pass; truncated JSON fails to parse.
+    jq -se 'length == 1 and (.[0] | type == "object" and (.used | type == "boolean")
+              and (.hasNonTar | type == "boolean") and (.complete | type == "boolean")
+              and (.tables | type == "array" and all(.[]; type == "object" and (.table | type == "string"))))' \
+        "$dir/census.json" >/dev/null 2>&1 \
+      || { echo "/cluster/segmentFormat/census: not the JSON expected: $(snippet "$dir/census.json")" >&2; exit 1; }
+    if ! jq -e '.complete' "$dir/census.json" >/dev/null; then
+      echo "/cluster/segmentFormat/census could not count every table: $(jq -r '[.tables[] | select(has("error")) | "\(.table) (\(.error))"] | .[:5] | join("; ")' "$dir/census.json" | head -c 400)" >&2
+      exit 1
+    fi
+    # Every table counted, whatever 'complete' says: a row with an error or
+    # without both counts is a table that was not.
+    bad="$(jq -r '[.tables[] | select(has("error") or (.packs | type != "number") or (.unknown | type != "number"))
+                  | "\(.table)\(if has("error") then " (\(.error))" else " (no counts)" end)"] | .[:5] | join("; ")' \
+      "$dir/census.json")" || { echo "cannot read $dir/census.json" >&2; exit 1; }
+    [ -z "$bad" ] || { echo "/cluster/segmentFormat/census did not count: $(printf '%s' "$bad" | head -c 400)" >&2; exit 1; }
+    jq -r --arg p "$pod" '.tables[] | select(.packs + .unknown > 0) | "\($p) PACKS \(.table) \(.packs) \(.unknown)"' \
+      "$dir/census.json" > "$dir/packs.list" || { echo "cannot write $dir/packs.list" >&2; exit 1; }
+    if jq -e '.hasNonTar' "$dir/census.json" >/dev/null && [ ! -s "$dir/packs.list" ]; then
+      echo "/cluster/segmentFormat/census says hasNonTar but lists no table with packs" >&2; exit 1
+    fi
+    cat "$dir/packs.list" >> "$found" || { echo "cannot write $found" >&2; exit 1; }
+    info "$pod: $(jq -r '.tables | length' "$dir/census.json") table(s) counted$(jq -r 'if .used then "" else " (none read: no pack was ever written)" end' "$dir/census.json"); $(wc -l < "$dir/packs.list" | tr -d ' ') with packs; pack writes $([ "$writes" = true ] && echo enabled || echo disabled)"
+  ) 2>"$dir/census.err" || rc=$?
+  [ "$rc" -ne 0 ] || exit 0
+  if [ "$writes" = true ]; then
+    info "$pod: pack writes are enabled, which refuses by itself; the census could not list the tables ($(tail -1 "$dir/census.err" 2>/dev/null))"
+    exit 0
   fi
-  jq -r --arg p "$pod" '.tables[] | select(.packs + .unknown > 0) | "\($p) PACKS \(.table) \(.packs) \(.unknown)"' \
-    "$dir/census.json" > "$dir/packs.list" || { echo "cannot write $dir/packs.list" >&2; exit 1; }
-  if jq -e '.hasNonTar' "$dir/census.json" >/dev/null && [ ! -s "$dir/packs.list" ]; then
-    echo "/cluster/segmentFormat/census says hasNonTar but lists no table with packs" >&2; exit 1
-  fi
-  cat "$dir/packs.list" >> "$found" || { echo "cannot write $found" >&2; exit 1; }
-  info "$pod: $(jq -r '.tables | length' "$dir/census.json") table(s) counted$(jq -r 'if .used then "" else " (none read: no pack was ever written)" end' "$dir/census.json"); $(wc -l < "$dir/packs.list" | tr -d ' ') with packs; pack writes $([ "$writes" = true ] && echo enabled || echo disabled)"
+  cat "$dir/census.err" >&2
+  exit 1
 )
 
 # Decides, like segment_layout_check (pinot_target_reason with
@@ -4019,15 +4046,17 @@ EOF
     fi
     [ "$rc" -eq 0 ] || { warn "could not read the external view of every pinot table"; bad=$((bad + 1)); }
   fi
-  if [ "$nstale" -gt 0 ] && [ "$COMMAND" = status ] && pinot_restart_may_downgrade; then
-    pinot_running_advice
-    warn "$nstale stale pod(s) across $total StatefulSets. Restarting the pinot pods may move them to a pinot that cannot read the $SEGMENT_LAYOUT_VERSION segment layout: read the warnings above first ('$0 restart' of pinot pods checks ZooKeeper for the layout before it deletes any)"
-    return 1
-  fi
-  if [ "$nstale" -gt 0 ] && [ "$COMMAND" = status ] && pinot_restart_may_downgrade "$PACK_VERSION"; then
-    pinot_running_advice
-    warn "$nstale stale pod(s) across $total StatefulSets. Restarting the pinot pods may move them to a pinot that cannot load pack segments: read the warnings above first ('$0 restart' of pinot pods reads the pack census before it deletes any)"
-    return 1
+  # Both warnings when both apply: a restart may leave pinot below either.
+  if [ "$nstale" -gt 0 ] && [ "$COMMAND" = status ]; then
+    local may_layout=false may_pack=false
+    if pinot_restart_may_downgrade; then may_layout=true; fi
+    if pinot_restart_may_downgrade "$PACK_VERSION"; then may_pack=true; fi
+    if [ "$may_layout" = true ] || [ "$may_pack" = true ]; then
+      pinot_running_advice
+      [ "$may_layout" = false ] || warn "$nstale stale pod(s) across $total StatefulSets. Restarting the pinot pods may move them to a pinot that cannot read the $SEGMENT_LAYOUT_VERSION segment layout: read the warnings above first ('$0 restart' of pinot pods checks ZooKeeper for the layout before it deletes any)"
+      [ "$may_pack" = false ] || warn "$nstale stale pod(s) across $total StatefulSets. Restarting the pinot pods may move them to a pinot that cannot load pack segments: read the warnings above first ('$0 restart' of pinot pods reads the pack census before it deletes any)"
+      return 1
+    fi
   fi
   [ "$nstale" -eq 0 ] || { warn "$nstale stale pod(s) across $total StatefulSets -- run '$0 restart \"<sts-or-class-glob>\" -n $NAMESPACE' (e.g. restart \"pinot-*\") to converge"; return 1; }
   [ "$bad" -eq 0 ] || { warn "$bad component(s) not fully ready / failed jobs"; return 1; }
