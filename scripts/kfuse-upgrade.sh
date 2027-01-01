@@ -104,6 +104,21 @@
 # same reads with zkCli in the ZooKeeper pod, before the rollback).
 # --skip-segment-layout-check skips it. A fresh install is not checked.
 #
+# Pack check: pinot from the pack release (PACK_VERSION in this script; not
+# fixed yet) can write segments as packs (segment format v4), which an older
+# pinot cannot load. A 'rollback', 'upgrade' or 'restart' that may leave
+# pinot below it (decided as for the segment layout check, against that
+# version) first reads each pinot controller's segment format census, and
+# refuses while any table has pack segments or pack writes are enabled; the
+# way back is a reverse repack (RepackTask, direction=tar) on the current
+# release, whose steps a refusal prints. A controller that predates the
+# census (HTTP 404) cannot count packs: it passes unless the cluster config
+# says packs were written (pinot.segmentFormat.v4.used). It checks again
+# just before the first pinot pod is deleted, and fails closed like the
+# layout check. --skip-pack-census-check skips it. An upgrade to the pack
+# release or later, on its own pinot image, is not checked: no pack exists
+# before it.
+#
 # 4.4.1 licensing: the customer's secret kfuse-image-pull-credentials is checked
 # (and, for a 4.4.1+ target, its image pull secret must download the chart) before
 # anything changes; --license <license.json> first backs it up and replaces it.
@@ -203,6 +218,19 @@
 #                         they hold. For the offline way back (pinot scaled
 #                         down, so the check cannot run), or a target whose
 #                         pinot image you know reads the 4.4.1 layout
+#   --skip-pack-census-check
+#                         (rollback, upgrade, restart) Don't read the pinot
+#                         controllers' segment format census for pack
+#                         segments (segment format v4) and enabled pack
+#                         writes when the target may run a pinot below
+#                         the pack release (PACK_VERSION in this script; a
+#                         lower or unknown chart version, or another pinot
+#                         image), before helm or before the pinot restarts.
+#                         Unsafe: an older pinot cannot load a pack. For a
+#                         cluster whose packs were all turned back into
+#                         tars by a reverse repack (the cluster config
+#                         still says packs were written), or a target whose
+#                         pinot image you know reads packs
 #   --dry-run             (upgrade) check the secret, print the secret step, and
 #                         diff against the live release; no changes made.
 #                         The diff renders with global.disableLookupValidations=true,
@@ -301,6 +329,7 @@ DRY_RUN=false
 SKIP_ROLLUP_FLUSH=false
 SKIP_ROLLUP_TOPIC_RESET=false
 SKIP_SEGMENT_LAYOUT_CHECK=false
+SKIP_PACK_CENSUS_CHECK=false
 KAFKA_COMMAND_CONFIG=""
 
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/kfuse-upgrade.XXXXXX")"
@@ -411,6 +440,7 @@ while [ $# -gt 0 ]; do
     --skip-rollup-flush) SKIP_ROLLUP_FLUSH=true; shift ;;
     --skip-rollup-topic-reset) SKIP_ROLLUP_TOPIC_RESET=true; shift ;;
     --skip-segment-layout-check) SKIP_SEGMENT_LAYOUT_CHECK=true; shift ;;
+    --skip-pack-census-check) SKIP_PACK_CENSUS_CHECK=true; shift ;;
     --kafka-command-config) KAFKA_COMMAND_CONFIG="$2"; shift 2 ;;
     -h|--help) usage 0 ;;
     -*) die "unknown option: $1" ;;
@@ -2689,6 +2719,67 @@ pinot_runs_target() { # <split-manifest-dir>
        }' "$WORKDIR/img-live.list" "$WORKDIR/img-same.list" "$WORKDIR/img-replicas.list" "$WORKDIR/run-pods.list"
 }
 
+# Whether the pinot that this rollback, upgrade or restart leaves running may
+# be older than <min-version> (segment_layout_check: SEGMENT_LAYOUT_VERSION,
+# pack_census_check: PACK_VERSION), from the target chart version and the
+# pinot images. Sets
+#   PTR_RESULT    none: no check (PTR_MSG says why, for an info line)
+#                 on_target: every pinot pod already runs the target's pinot
+#                 image, of a version below <min-version> or unknown
+#                 (PTR_MSG: what runs)
+#                 check: check first (PTR_MSG: why)
+#   PTR_BY_IMAGE  true when it is checked only because the target's values
+#                 pin a pinot image that differs from what runs
+# The rules are segment_layout_check's (below). <reads> names what a pinot
+# of <min-version> reads ("the 4.4.1 layout"), <prefix> starts its info
+# lines ("segment layout"), <from-label> is the installed version.
+PTR_RESULT="" PTR_MSG="" PTR_BY_IMAGE=false
+pinot_target_reason() { # <op> <to-version|""> <to-label> <target-dir> <target-rev|""> <min-version> <reads> <prefix> <from-label>
+  local op="$1" to="$2" label="$3" dir="$4" rev="$5" min="$6" reads="$7" prefix="$8" from="$9" changes overrides="" orc=0
+  PTR_RESULT=check PTR_MSG="" PTR_BY_IMAGE=false
+  if [ "$op" != restart ] && pinot_runs_target "$dir"; then
+    local running
+    running="$(awk '{ n[$3]++ } END { for (i in n) printf "%s%s (%d pod(s))", (c++ ? "; " : ""), i, n[i] }' "$WORKDIR/run-pods.list")"
+    if version_known "$to" && ! version_lt "$to" "$min"; then
+      PTR_RESULT=none PTR_MSG="every pinot pod already runs the target's pinot image and every replica is up ($running) -- nothing changes for pinot, no check and no re-check"
+      return 0
+    fi
+    PTR_RESULT=on_target PTR_MSG="$running"
+    return 0
+  fi
+  # The installed version does not matter for a target below <min-version>
+  # (or one that cannot be ordered): an interrupted rollback leaves
+  # kfuse-version at the old version while the newer pinot still runs, and
+  # an older chart can carry a newer pinot image.
+  if ! version_known "$to"; then
+    PTR_MSG="the target ($label) is not a version x.y.z, so its pinot may be older than $min"
+  elif version_lt "$to" "$min"; then
+    PTR_MSG="the target $to is below $min"
+  elif [ "$op" = restart ]; then
+    # What a restart brings is the live specs, not helm's record of them:
+    # pinot_restart_may_downgrade has found that they are not (or cannot be
+    # told to be) a >= <min-version> chart's own image, so compare them.
+    PTR_MSG="the pinot pods do not run their StatefulSets' image, and the StatefulSets do not have the own pinot image of a $min+ chart (or it cannot be told): $(pinot_image_changes "$dir" | head -5 | paste -sd ';' - | sed 's/;/; /g')"
+  else
+    if [ "$op" = upgrade ]; then overrides="$(user_pinot_image_values)" || orc=$?
+    else overrides="$(revision_pinot_image_values "$rev")" || orc=$?
+    fi
+    if [ "$orc" -eq 0 ] && [ -z "$overrides" ]; then
+      PTR_RESULT=none PTR_MSG="the target is a $to chart on its own pinot image, which reads $reads -- no check needed"
+      return 0
+    fi
+    info "$prefix: the target's values set the pinot image (${overrides:-the values could not be read}) -- comparing it with what runs"
+    changes="$(pinot_image_changes "$dir")"
+    if [ -n "$changes" ]; then
+      PTR_MSG="the target's pinot image is set by its values and differs from what runs, and which pinot an image tag holds cannot be told from it: $(printf '%s\n' "$changes" | head -5 | paste -sd ';' - | sed 's/;/; /g')"
+      PTR_BY_IMAGE=true
+    fi
+  fi
+  if [ -z "$PTR_MSG" ]; then
+    PTR_RESULT=none PTR_MSG="$from -> $label keeps the pinot image that runs now -- no check needed"
+  fi
+}
+
 # Decides whether this rollback, upgrade or restart can leave pinot running
 # an image that cannot read the 4.4.1 segment layout and, if so, checks
 # ZooKeeper through every pinot controller of the release and dies -- before
@@ -2711,66 +2802,33 @@ pinot_runs_target() { # <split-manifest-dir>
 # runs (pinot_running_state: RUN_PRE), which keeps pinot's upgrade gate
 # closed: no chunk or bucket is created while it runs.
 segment_layout_check() { # <install|upgrade|rollback|restart> <from-version|""> <to-version|""> <to-label> <target-dir> <rerun-command> [target-rev]
-  local op="$1" from="$2" to="$3" label="$4" dir="$5" why="" changes overrides="" orc=0
+  local op="$1" from="$2" to="$3" label="$4" dir="$5" why=""
   [ "$op" != install ] || return 0
   SEGMENT_LAYOUT_OP="$op"; SEGMENT_LAYOUT_FROM="${from:-unknown version}"; SEGMENT_LAYOUT_TO="$label"
   SEGMENT_LAYOUT_RERUN="$6"
   sort -V </dev/null >/dev/null 2>&1 \
     || die "sort -V unavailable; cannot tell whether $SEGMENT_LAYOUT_FROM -> $label crosses $SEGMENT_LAYOUT_VERSION (use --skip-segment-layout-check to proceed without the segment layout check)"
-  if [ "$op" != restart ] && pinot_runs_target "$dir"; then
-    local running
-    running="$(awk '{ n[$3]++ } END { for (i in n) printf "%s%s (%d pod(s))", (c++ ? "; " : ""), i, n[i] }' "$WORKDIR/run-pods.list")"
-    if version_known "$to" && ! version_lt "$to" "$SEGMENT_LAYOUT_VERSION"; then
-      info "segment layout: every pinot pod already runs the target's pinot image and every replica is up ($running) -- nothing changes for pinot, no check and no re-check"
-      return 0
-    fi
-    # A < 4.4.1 (or unknown) pinot already runs. Mode chunked cannot start a
-    # chunk while it does (pinot's upgrade gate), and the way back from an
-    # upgrade stopped after setup-pinot set it must not be refused for it.
-    # But chunks or bucketed metadata already there are segments that pinot
-    # cannot read (pods recreated on the old image after a stopped
-    # rollback): look for those, and say how to get forward.
-    SEGMENT_LAYOUT_ON_TARGET=true
-    log "Phase 0: every pinot pod already runs the target's pinot image ($running), which may be below $SEGMENT_LAYOUT_VERSION -- nothing changes for pinot, but check ZooKeeper for chunks and bucketed metadata it cannot read (mode chunked is ignored: no chunk starts while this pinot runs)"
-    if [ "$SKIP_SEGMENT_LAYOUT_CHECK" = true ]; then
-      warn "SKIPPED (--skip-segment-layout-check): chunk resources or mixed/bucketed segment metadata, if any, are segments this pinot does not see"
-      return 0
-    fi
-    segment_layout_run first
-    return 0
-  fi
-  # The installed version does not matter for a target below the layout
-  # version (or one that cannot be ordered): an interrupted rollback leaves
-  # kfuse-version at the old version while the 4.4.1 pinot still runs, and a
-  # < 4.4.1 chart can carry a 4.4.1 pinot image.
-  if ! version_known "$to"; then
-    why="the target ($label) is not a version x.y.z, so its pinot may be older than $SEGMENT_LAYOUT_VERSION"
-  elif version_lt "$to" "$SEGMENT_LAYOUT_VERSION"; then
-    why="the target $to is below $SEGMENT_LAYOUT_VERSION"
-  elif [ "$op" = restart ]; then
-    # What a restart brings is the live specs, not helm's record of them:
-    # pinot_restart_may_downgrade has found that they are not (or cannot be
-    # told to be) a >= 4.4.1 chart's own image, so compare them.
-    why="the pinot pods do not run their StatefulSets' image, and the StatefulSets do not have the own pinot image of a $SEGMENT_LAYOUT_VERSION+ chart (or it cannot be told): $(pinot_image_changes "$dir" | head -5 | paste -sd ';' - | sed 's/;/; /g')"
-  else
-    if [ "$op" = upgrade ]; then overrides="$(user_pinot_image_values)" || orc=$?
-    else overrides="$(revision_pinot_image_values "${7:-}")" || orc=$?
-    fi
-    if [ "$orc" -eq 0 ] && [ -z "$overrides" ]; then
-      info "segment layout: the target is a $to chart on its own pinot image, which reads the $SEGMENT_LAYOUT_VERSION layout -- no check needed"
-      return 0
-    fi
-    info "segment layout: the target's values set the pinot image (${overrides:-the values could not be read}) -- comparing it with what runs"
-    changes="$(pinot_image_changes "$dir")"
-    if [ -n "$changes" ]; then
-      why="the target's pinot image is set by its values and differs from what runs, and which pinot an image tag holds cannot be told from it: $(printf '%s\n' "$changes" | head -5 | paste -sd ';' - | sed 's/;/; /g')"
-      SEGMENT_LAYOUT_BY_IMAGE=true
-    fi
-  fi
-  if [ -z "$why" ]; then
-    info "segment layout: $SEGMENT_LAYOUT_FROM -> $label keeps the pinot image that runs now -- no check needed"
-    return 0
-  fi
+  pinot_target_reason "$op" "$to" "$label" "$dir" "${7:-}" "$SEGMENT_LAYOUT_VERSION" \
+    "the $SEGMENT_LAYOUT_VERSION layout" "segment layout" "$SEGMENT_LAYOUT_FROM"
+  case "$PTR_RESULT" in
+    none) info "segment layout: $PTR_MSG"; return 0 ;;
+    on_target)
+      # A < 4.4.1 (or unknown) pinot already runs. Mode chunked cannot start a
+      # chunk while it does (pinot's upgrade gate), and the way back from an
+      # upgrade stopped after setup-pinot set it must not be refused for it.
+      # But chunks or bucketed metadata already there are segments that pinot
+      # cannot read (pods recreated on the old image after a stopped
+      # rollback): look for those, and say how to get forward.
+      SEGMENT_LAYOUT_ON_TARGET=true
+      log "Phase 0: every pinot pod already runs the target's pinot image ($PTR_MSG), which may be below $SEGMENT_LAYOUT_VERSION -- nothing changes for pinot, but check ZooKeeper for chunks and bucketed metadata it cannot read (mode chunked is ignored: no chunk starts while this pinot runs)"
+      if [ "$SKIP_SEGMENT_LAYOUT_CHECK" = true ]; then
+        warn "SKIPPED (--skip-segment-layout-check): chunk resources or mixed/bucketed segment metadata, if any, are segments this pinot does not see"
+        return 0
+      fi
+      segment_layout_run first
+      return 0 ;;
+  esac
+  why="$PTR_MSG"; SEGMENT_LAYOUT_BY_IMAGE="$PTR_BY_IMAGE"
   log "Phase 0: $why -- check ZooKeeper for the pinot $SEGMENT_LAYOUT_VERSION segment layout first"
   if [ "$SKIP_SEGMENT_LAYOUT_CHECK" = true ]; then
     warn "SKIPPED (--skip-segment-layout-check): if any table still has chunk resources, mixed/bucketed segment metadata or segmentLayout.mode chunked, a < $SEGMENT_LAYOUT_VERSION pinot will not see those segments"
@@ -2797,17 +2855,27 @@ segment_layout_recheck() {
   segment_layout_run before-restart
 }
 
-# Set (to segment_layout_restart_hook) for a run that checked the layout and
-# restarts pods itself. restart_one_sts and restart_group call it once, just
+# The same for the pack census (pack_census_check armed it): until the
+# controllers restart, a commit can still write a pack.
+pack_census_recheck() {
+  [ "$PACK_CENSUS_CHECKED" = true ] || return 0
+  log "Checking pinot again for pack segments, just before the first pinot pod restarts"
+  pack_census_run before-restart
+}
+
+# Set (to pinot_restart_recheck_hook) for a run that checked the layout or
+# the pack census and restarts pods itself. restart_one_sts and restart_group call it once, just
 # before the first pod of a pinot StatefulSet is deleted; a pinot
 # StatefulSet with nothing to restart leaves it armed.
 PRE_PINOT_RESTART_HOOK=""
-segment_layout_restart_hook() {
-  # A stop here is explained by segment_layout_state, not by the EXIT
-  # trap's "re-run the same upgrade" (which would restart pinot).
+pinot_restart_recheck_hook() {
+  # A stop here is explained by segment_layout_state / pack_census_state,
+  # not by the EXIT trap's "re-run the same upgrade" (which would restart
+  # pinot).
   local phase="$RESTART_PHASE"
   RESTART_PHASE=false
   segment_layout_recheck
+  pack_census_recheck
   RESTART_PHASE="$phase"
 }
 pre_pinot_restart() { # <class...> about to restart
@@ -2954,6 +3022,330 @@ segment_layout_run() { # <first|before-restart>
     die "$SEGMENT_LAYOUT_OP refused: the pinot $SEGMENT_LAYOUT_VERSION segment layout is in ZooKeeper (see above) -- $(segment_layout_state "$stage"). --skip-segment-layout-check overrides (unsafe)"
   fi
   die "the pinot $SEGMENT_LAYOUT_VERSION segment layout is in ZooKeeper (see above) -- $(segment_layout_state "$stage")"
+}
+
+# ---------------------------------------------------------------------------
+# Rollback: refuse while pinot holds pack segments (segment format v4)
+# ---------------------------------------------------------------------------
+# Pinot PACK_VERSION can write a segment as a pack (segment format v4: one
+# range-readable object, segment.version v4 in its ZK metadata) instead of a
+# tar; a pinot below it cannot download or load one, so a table with packs
+# loses those segments on a rollback. Nothing writes a pack until the
+# cluster's write gate is opened by hand (POST
+# /cluster/segmentFormat/enableWrites, refused while any controller, server
+# or minion is older) and a table's segmentFormat says packs. Before the
+# first pack, pinot sets the cluster config key pinot.segmentFormat.v4.used
+# (never cleared); the controller's census (GET
+# /cluster/segmentFormat/census) counts every table's tars and packs from
+# their ZK metadata once that key is set. The way back is a reverse repack
+# (pack to tar, lossless) on the pack release first.
+#
+# The check decides when to run like the segment layout check
+# (pinot_target_reason, with PACK_VERSION), and reads every pinot cluster
+# of the release through its controller's API:
+#   - GET /cluster/segmentFormat: writeEnabled true blocks (a commit can
+#     write a pack before the old controllers are up), except when every
+#     pinot pod already runs the target (pinot_target_reason on_target);
+#   - GET /cluster/segmentFormat/census: any table with packs, or with
+#     segments of a format this pinot does not know, blocks; a census that
+#     could not count a table ("complete": false) is a failed read.
+#   - A controller that predates the census (404 on /cluster/segmentFormat)
+#     can count nothing: then the used key decides (GET /cluster/configs).
+#     Not set: no pack was ever written, pass. Set: packs may be there that
+#     this pinot cannot read; refused, and the way out is forward (a pack
+#     release counts them). The key stays set after a reverse repack, so a
+#     cluster rolled back that way is refused here until
+#     --skip-pack-census-check.
+# When every pinot pod already runs the target's image and its controller
+# has the census, that pinot reads packs: pass. The re-check before the
+# first pinot pod deletion always runs after a clean first check.
+# TODO(objectstore-v4): set PACK_VERSION to the release that ships segment
+# format v4 (the first chart whose pinot reads packs), the release after the
+# segment chunks and buckets one (SEGMENT_LAYOUT_VERSION); not fixed yet.
+PACK_VERSION="4.5.0"
+PACK_USED_KEY="pinot.segmentFormat.v4.used"
+PACK_CENSUS_TIMEOUT="${PACK_CENSUS_TIMEOUT:-600}" # the census reads every segment's ZK metadata
+PACK_CENSUS_CHECKED=false # arms the re-check before the first pinot pod restarts
+PACK_CENSUS_ON_TARGET=false
+PACK_CENSUS_OP=""         # rollback | upgrade | restart
+PACK_CENSUS_TO=""         # the target, as a label
+PACK_CENSUS_RERUN=""      # the command that retries this run
+PACK_CENSUS_BY_IMAGE=false
+
+# Calls the controller API in <pod> (as pinot_api) and writes the body to
+# <body-file>; prints the HTTP status. Fails, with the reason on stderr, when
+# there is no HTTP answer (kubectl exec or curl failed, timed out, cut short).
+pinot_api_http() { # <controller-pod> <GET|POST> <path> <max-seconds> <body-file>
+  local t="$4" rc=0 code
+  kubectl -n "$NAMESPACE" exec --request-timeout="$((t + 30))s" "$1" -- \
+    bash -c "$POD_CURL_SH"'curl "$@"' _ -s --max-time "$t" -X "$2" -w '\nKFUSE_HTTP %{http_code}\n' \
+    "http://localhost:9000$3" > "$5.raw" 2>"$5.err" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "$3: no answer (exit $rc$([ "$rc" = 28 ] && echo ', timed out')): $(tail -1 "$5.err" 2>/dev/null)" >&2
+    return 1
+  fi
+  code="$(tail -1 "$5.raw" | sed -n 's/^KFUSE_HTTP \([0-9][0-9][0-9]\)$/\1/p')"
+  [ -n "$code" ] || { echo "$3: answer cut short (no status)" >&2; return 1; }
+  sed '$d' "$5.raw" > "$5" || { echo "cannot write $5" >&2; return 1; }
+  printf '%s\n' "$code"
+}
+
+# Reads one pinot cluster through <controller-pod> and appends to
+# <found-file> "<pod> PACKS <table> <packs> <unknown>" for every table with
+# packs or segments of an unknown format, "<pod> WRITES - - -" when pack
+# writes are enabled (not on_target), and "<pod> USED - - -" when the
+# controller predates the census while the used key is set. Fails, with the
+# reason on stderr, unless every read answered as expected. Called as
+# 'pack_census_scan ... || rc=$?' (set -e off there), so every step that
+# matters ends in '|| exit 1'.
+pack_census_scan() ( # <controller-pod> <found-file>
+  set -euo pipefail
+  pod="$1"; found="$2"; dir="$WORKDIR/packcensus.$pod"
+  if ! { rm -rf "$dir" && mkdir -p "$dir"; }; then echo "cannot create $dir" >&2; exit 1; fi
+  put() { printf '%s\n' "$1" >> "$found" || { echo "cannot write $found" >&2; return 1; }; }
+  snippet() { head -c 200 "$1" 2>/dev/null | tr -d '\n' || true; }
+  code="$(pinot_api_http "$pod" GET /cluster/segmentFormat 30 "$dir/gate.json")" || exit 1
+  case "$code" in
+    200) ;;
+    404)
+      # A pinot without packs: it cannot count them, but pinot sets the used
+      # key before the first pack.
+      code="$(pinot_api_http "$pod" GET /cluster/configs 30 "$dir/configs.json")" || exit 1
+      [ "$code" = 200 ] || { echo "/cluster/configs: HTTP $code: $(snippet "$dir/configs.json")" >&2; exit 1; }
+      used="$(jq -er --arg k "$PACK_USED_KEY" 'select(type == "object") | (.[$k] // "") | tostring | ascii_downcase == "true" | tostring' \
+        "$dir/configs.json" 2>/dev/null)" \
+        || { echo "/cluster/configs: not the JSON expected: $(snippet "$dir/configs.json")" >&2; exit 1; }
+      if [ "$used" = true ]; then
+        info "$pod: this controller predates the segment format census, and the cluster config says packs were written ($PACK_USED_KEY=true)"
+        put "$pod USED - - -" || exit 1
+      else
+        info "$pod: this controller predates the segment format census, and no pack was ever written ($PACK_USED_KEY not set)"
+      fi
+      exit 0 ;;
+    *) echo "/cluster/segmentFormat: HTTP $code: $(snippet "$dir/gate.json")" >&2; exit 1 ;;
+  esac
+  writes="$(jq -er 'select(type == "object" and (.writeEnabled | type == "boolean")) | .writeEnabled | tostring' "$dir/gate.json" 2>/dev/null)" \
+    || { echo "/cluster/segmentFormat: not the JSON expected: $(snippet "$dir/gate.json")" >&2; exit 1; }
+  if [ "$PACK_CENSUS_ON_TARGET" = true ]; then
+    # The pinot that runs, and stays, has the census: it reads packs.
+    info "$pod: the pinot that runs reads pack segments -- nothing to check"
+    exit 0
+  fi
+  [ "$writes" != true ] || put "$pod WRITES - - -" || exit 1
+  info "$pod: counting tar and pack segments (the census reads every segment's ZK metadata; up to ${PACK_CENSUS_TIMEOUT}s)"
+  code="$(pinot_api_http "$pod" GET /cluster/segmentFormat/census "$PACK_CENSUS_TIMEOUT" "$dir/census.json")" || exit 1
+  [ "$code" = 200 ] || { echo "/cluster/segmentFormat/census: HTTP $code: $(snippet "$dir/census.json")" >&2; exit 1; }
+  # -s: an empty body is [] (length 0), not a pass; truncated JSON fails to parse.
+  jq -se 'length == 1 and (.[0] | type == "object" and (.used | type == "boolean")
+            and (.hasNonTar | type == "boolean") and (.complete | type == "boolean")
+            and (.tables | type == "array" and all(.[]; type == "object" and (.table | type == "string")
+              and (has("error") or ((.packs | type == "number") and (.unknown | type == "number"))))))' \
+      "$dir/census.json" >/dev/null 2>&1 \
+    || { echo "/cluster/segmentFormat/census: not the JSON expected: $(snippet "$dir/census.json")" >&2; exit 1; }
+  if ! jq -e '.complete' "$dir/census.json" >/dev/null; then
+    echo "/cluster/segmentFormat/census could not count every table: $(jq -r '[.tables[] | select(has("error")) | "\(.table) (\(.error))"] | .[:5] | join("; ")' "$dir/census.json" | head -c 400)" >&2
+    exit 1
+  fi
+  jq -r --arg p "$pod" '.tables[] | select(.packs + .unknown > 0) | "\($p) PACKS \(.table) \(.packs) \(.unknown)"' \
+    "$dir/census.json" > "$dir/packs.list" || { echo "cannot write $dir/packs.list" >&2; exit 1; }
+  if jq -e '.hasNonTar' "$dir/census.json" >/dev/null && [ ! -s "$dir/packs.list" ]; then
+    echo "/cluster/segmentFormat/census says hasNonTar but lists no table with packs" >&2; exit 1
+  fi
+  cat "$dir/packs.list" >> "$found" || { echo "cannot write $found" >&2; exit 1; }
+  info "$pod: $(jq -r '.tables | length' "$dir/census.json") table(s) counted$(jq -r 'if .used then "" else " (none read: no pack was ever written)" end' "$dir/census.json"); $(wc -l < "$dir/packs.list" | tr -d ' ') with packs; pack writes $([ "$writes" = true ] && echo enabled || echo disabled)"
+)
+
+# Decides, like segment_layout_check (pinot_target_reason with
+# PACK_VERSION), whether this rollback, upgrade or restart can leave pinot
+# running an image that cannot read pack segments and, if so, reads every
+# pinot cluster's census and dies -- before anything changes -- while it
+# finds packs (pack_census_scan) or cannot complete the read. After a clean
+# first check it arms the re-check before the first pinot pod deletion
+# (PACK_CENSUS_CHECKED); not for 'restart', which runs no helm.
+pack_census_check() { # <install|upgrade|rollback|restart> <from-version|""> <to-version|""> <to-label> <target-dir> <rerun-command> [target-rev]
+  local op="$1" from="$2" to="$3" label="$4" dir="$5"
+  [ "$op" != install ] || return 0
+  PACK_CENSUS_OP="$op"; PACK_CENSUS_TO="$label"; PACK_CENSUS_RERUN="$6"
+  sort -V </dev/null >/dev/null 2>&1 \
+    || die "sort -V unavailable; cannot tell whether ${from:-unknown version} -> $label crosses $PACK_VERSION (use --skip-pack-census-check to proceed without the pack census check)"
+  pinot_target_reason "$op" "$to" "$label" "$dir" "${7:-}" "$PACK_VERSION" \
+    "pack segments" "pack census" "${from:-unknown version}"
+  case "$PTR_RESULT" in
+    none) info "pack census: $PTR_MSG"; return 0 ;;
+    on_target)
+      # What runs stays: refusing protects nothing, unless packs are there
+      # that it cannot read (pods recreated on an old image after a stopped
+      # rollback). Pack writes enabled do not matter: an older pinot writes none.
+      PACK_CENSUS_ON_TARGET=true
+      log "Phase 0: every pinot pod already runs the target's pinot image ($PTR_MSG), which may be below $PACK_VERSION -- nothing changes for pinot, but check for pack segments it cannot read"
+      if [ "$SKIP_PACK_CENSUS_CHECK" = true ]; then
+        warn "SKIPPED (--skip-pack-census-check): pack segments, if any, are segments this pinot does not serve"
+        return 0
+      fi
+      pack_census_run first
+      return 0 ;;
+  esac
+  PACK_CENSUS_BY_IMAGE="$PTR_BY_IMAGE"
+  log "Phase 0: $PTR_MSG -- check pinot for pack segments (segment format v4) first"
+  if [ "$SKIP_PACK_CENSUS_CHECK" = true ]; then
+    warn "SKIPPED (--skip-pack-census-check): if any table has pack segments, a < $PACK_VERSION pinot cannot load them"
+    return 0
+  fi
+  pack_census_run first
+  [ "$op" != restart ] || return 0
+  PACK_CENSUS_CHECKED=true
+}
+
+# What the cluster is left with when the check stops the run (<stage>).
+pack_census_state() { # <first|before-restart>
+  case "$1" in
+    first) echo "$PACK_CENSUS_OP not started: this run changed nothing" ;;
+    before-restart) echo "$PACK_CENSUS_OP stopped before any pinot pod restarted: helm has already moved the release to $PACK_CENSUS_TO, and ZooKeeper and Kafka may have restarted onto it, while the pinot pods still run what they ran (see the warnings above for what that is and how to bring helm back to it, promptly); then follow the steps above and try again" ;;
+  esac
+}
+
+# The steps that turn every pack back into a tar, for a refusal (lines of
+# <found-file>, see pack_census_scan). Printed whole: customers cannot read
+# the pinot repo. Mirrors docs/objectstore-pack-v4-design.md (Old tar and
+# new pack segments together: Rollback, Downgrade; Phases) in it.
+pack_census_runbook() { # <found-file>
+  local f="$1" ns="$NAMESPACE" pods writes tables pod t n u raw type
+  pods="$(awk '{ print $1 }' "$f" | sort -u | paste -sd ';' - | sed 's/;/, /g')"
+  writes="$(awk '$2 == "WRITES" { print $1 }' "$f" | sort -u | paste -sd ';' - | sed 's/;/, /g')"
+  tables="$(awk '$2 == "PACKS" { print $1, $3, $4, $5 }' "$f" | sort -u)"
+  printf '\n' >&2
+  rb "BEFORE ROLLING PINOT BACK BELOW $PACK_VERSION, TURN EVERY PACK SEGMENT BACK INTO A TAR."
+  rb "Do it on the release installed now, with the cluster up: its pinot reads and writes both formats."
+  rb "Pinot clusters with something to do (controller pods): $pods"
+  rb ""
+  rb "The calls below go to a controller's API; forward its port first, in another terminal, and keep it"
+  rb "running (the pinot image has no curl):"
+  rb "       kubectl -n $ns port-forward pod/<controller pod> 9000:9000"
+  rb ""
+  rb "1. Stop writing packs, on every pinot cluster listed${writes:+ (writes are enabled now on: $writes)}:"
+  rb "       curl -s -X POST 'http://localhost:9000/cluster/segmentFormat/disableWrites'"
+  rb "       curl -s 'http://localhost:9000/cluster/segmentFormat'        # writeEnabled: false"
+  rb "   New segments are written as tars again; the packs stay, and are still read."
+  rb ""
+  rb "2. Move every stream back to Server disk in the Tiered Storage UI, and wait until no segment is in"
+  rb "   Object store: a repack to tar skips those. Per table:"
+  rb "       curl -s 'http://localhost:9000/segments/<table>/objectstoreStatus?type=<REALTIME|OFFLINE>'"
+  rb ""
+  rb "3. Repack each table listed below to tar:"
+  rb "       curl -s -X POST 'http://localhost:9000/segments/<table>/repack?type=<REALTIME|OFFLINE>&direction=tar'"
+  rb "   The table's lead controller starts RepackTasks on its runs, oldest segments first, at most the"
+  rb "   stream's max_tasks at a time and none while the stream is paused (Tiered Storage). Its progress:"
+  rb "       curl -s 'http://localhost:9000/segments/<table>/repack?type=<REALTIME|OFFLINE>'"
+  rb "   A repack keeps each segment's CRC: nothing is lost. Segments of an unknown format were written by"
+  rb "   a newer pinot than the one installed now, and a repack here cannot turn them back: ask Kloudfuse."
+  if [ -n "$tables" ]; then
+    rb "   Tables (<controller pod> <table> <type>: packs[, of an unknown format]):"
+    while read -r pod t n u; do
+      raw="${t%_*}"; type="${t##*_}"
+      rb "       $pod $raw $type: $n$([ "$u" = 0 ] || echo ", $u unknown")"
+    done <<< "$tables"
+  else
+    rb "   Tables: none found with packs."
+  fi
+  rb ""
+  rb "4. Check: every table's packs and unknown are 0, and hasNonTar is false:"
+  rb "       curl -s 'http://localhost:9000/cluster/segmentFormat/census'"
+  rb ""
+  if [ "$PACK_CENSUS_OP" = rollback ]; then
+    rb "5. Roll back again (it reads the census first and stops, changing nothing, while a pack is left):"
+  else
+    rb "5. Re-run this command (it reads the census first and stops, changing nothing, while a pack is left):"
+  fi
+  rb "       $PACK_CENSUS_RERUN"
+  rb "   Keep pack writes off until then. After it, pinot's record that packs were written"
+  rb "   ($PACK_USED_KEY) stays set, and the older pinot cannot count packs:"
+  rb "   a later run that checks for them refuses until --skip-pack-census-check (safe once step 4"
+  rb "   showed none)."
+  rb ""
+  rb "More detail: docs/objectstore-pack-v4-design.md, 'Old tar and new pack segments together', in the"
+  rb "pinot repo (ask Kloudfuse)."
+}
+
+# The steps when the controller that runs cannot count packs but the
+# cluster says they were written (USED), or pinot already runs the target
+# and it predates packs: go forward to a pinot that reads and counts them.
+pack_census_forward() {
+  printf '\n' >&2
+  rb "PINOT RUNS AN IMAGE BELOW $PACK_VERSION, AND THE CLUSTER SAYS PACK SEGMENTS WERE WRITTEN"
+  rb "($PACK_USED_KEY)."
+  rb "That pinot cannot load packs, nor count them. Go forward first:"
+  rb "1. Upgrade to $PACK_VERSION or later, on its own pinot image ('helm history $RELEASE -n $NAMESPACE' lists"
+  rb "   the charts):"
+  rb "       $0 upgrade <values.yaml> <a $PACK_VERSION+ version> [your usual options]"
+  rb "2. Once every pinot pod runs it, re-run: $PACK_CENSUS_RERUN"
+  rb "   It reads the census, and while packs are left its refusal lists the tables and the reverse repack."
+  rb "If every pack was already turned back into a tar (a $PACK_VERSION+ census showed none before the"
+  rb "rollback), the key is only left over: pinot never clears it. Then --skip-pack-census-check is safe."
+}
+
+# Reads every pinot cluster of the release (pack_census_scan), retrying a
+# read that fails as segment_layout_run does (a finding is never retried).
+# Returns when nothing is found, else prints what was found and the steps,
+# and dies with what state the cluster is in (<stage>).
+pack_census_run() { # <first|before-restart>
+  local stage="$1" ctrls ctrl rc delay budget waited found="$WORKDIR/packcensus.found" n
+  local cannot="Fix the cause and re-run, or pass --skip-pack-census-check if you have checked the census yourself (GET /cluster/segmentFormat/census on every pinot controller)"
+  [ "$stage" = first ] || cannot="Fix the cause, check the census again (GET /cluster/segmentFormat/census on every pinot controller), and do not restart pinot pods until no pack is left"
+  discover_sts > "$WORKDIR/packcensus-sts.list" \
+    || { warn "cannot list the StatefulSets"; pinot_running_advice; die "the pack census check could not be completed -- $(pack_census_state "$stage"). $cannot"; }
+  ctrls="$(awk '$2 == "pinot-controller" { print $1 "-0" }' "$WORKDIR/packcensus-sts.list")"
+  [ -n "$ctrls" ] || { warn "no pinot controller StatefulSet found for release '$RELEASE'"; pinot_running_advice; die "the pack census check could not be completed -- $(pack_census_state "$stage"). $cannot"; }
+  : > "$found" || die "cannot write $found: the pack census check could not be completed -- $(pack_census_state "$stage")"
+  if [ "$stage" = first ]; then budget="$SEGMENT_LAYOUT_RETRY_FIRST"; else budget="$SEGMENT_LAYOUT_RETRY_RECHECK"; fi
+  waited=0
+  for ctrl in $ctrls; do
+    delay="$SEGMENT_LAYOUT_RETRY_DELAY"
+    while :; do
+      rc=0
+      : > "$found.pod" || die "cannot write $found.pod: the pack census check could not be completed -- $(pack_census_state "$stage")"
+      pack_census_scan "$ctrl" "$found.pod" 2>"$WORKDIR/packcensus.err" || rc=$?
+      [ "$rc" -ne 0 ] || break
+      warn "$ctrl: $(tail -1 "$WORKDIR/packcensus.err" 2>/dev/null)"
+      if [ "$((waited + delay))" -gt "$budget" ]; then
+        pinot_running_advice
+        die "the pack census check could not be completed -- $(pack_census_state "$stage"). $cannot"
+      fi
+      warn "$ctrl: the read failed -- reading again in ${delay}s"
+      sleep "$delay"
+      waited=$((waited + delay)); delay=$((delay * 2)); [ "$delay" -le 60 ] || delay=60
+    done
+    cat "$found.pod" >> "$found" || die "cannot write $found: the pack census check could not be completed -- $(pack_census_state "$stage")"
+  done
+  if [ ! -s "$found" ]; then
+    if [ "$PACK_CENSUS_ON_TARGET" = true ]; then
+      info "no pack segments the pinot that runs cannot read ($(echo "$ctrls" | wc -l | tr -d ' ') pinot cluster(s))"
+    else
+      info "no pack segments and pack writes disabled ($(echo "$ctrls" | wc -l | tr -d ' ') pinot cluster(s)) -- safe to go below $PACK_VERSION"
+    fi
+    return 0
+  fi
+  warn "pinot may hold pack segments (segment format v4), which a < $PACK_VERSION pinot cannot load:"
+  n="$(awk '$2 == "PACKS"' "$found" | wc -l | tr -d ' ')"
+  [ "$n" -eq 0 ] || warn "  $n table(s) with packs, e.g. $(awk '$2 == "PACKS" { print $3 ": " $4 ($5 == 0 ? "" : " + " $5 " unknown") " on " $1 }' "$found" \
+    | head -5 | paste -sd ';' - | sed 's/;/; /g')"
+  n="$(awk '$2 == "WRITES" { print $1 }' "$found" | paste -sd ';' - | sed 's/;/, /g')"
+  [ -z "$n" ] || warn "  pack writes enabled on: $n (a commit can write a pack before the old controllers are up)"
+  n="$(awk '$2 == "USED" { print $1 }' "$found" | paste -sd ';' - | sed 's/;/, /g')"
+  [ -z "$n" ] || warn "  packs were written, and this pinot cannot count them, on: $n"
+  pinot_running_state
+  # A cluster whose controller cannot count packs needs a pack release
+  # first; one with packs or writes enabled, the reverse repack.
+  ! awk '$2 == "USED" { f = 1 } END { exit !f }' "$found" || pack_census_forward
+  if awk '$2 == "PACKS" || $2 == "WRITES" { f = 1 } END { exit !f }' "$found"; then
+    pack_census_runbook "$found"
+    [ "$PACK_CENSUS_BY_IMAGE" = false ] || [ "$stage" != first ] \
+      || warn "this was checked only because the target's values pin a pinot image: if you know that image reads pack segments (a pinot of kfuse $PACK_VERSION or later), --skip-pack-census-check is safe"
+  fi
+  pinot_running_advice
+  if [ "$stage" = first ]; then
+    die "$PACK_CENSUS_OP refused: pinot may hold pack segments that a < $PACK_VERSION pinot cannot load (see above) -- $(pack_census_state "$stage"). --skip-pack-census-check overrides (unsafe)"
+  fi
+  die "pinot may hold pack segments that a < $PACK_VERSION pinot cannot load (see above) -- $(pack_census_state "$stage")"
 }
 
 # ---------------------------------------------------------------------------
@@ -3472,8 +3864,15 @@ cmd_upgrade() {
   segment_layout_check "$([ "$IS_INSTALL" = true ] && echo install || echo upgrade)" \
     "$from_version" "$to_version" "${to_version:-$TARGET (version unknown)}" "$WORKDIR/target" \
     "$0 upgrade <values.yaml> $TARGET [your usual options] (the same command as this run)"
+  # The same for pack segments (segment format v4), which a pinot below
+  # PACK_VERSION cannot load: an upgrade to the pack release or later on its
+  # own image is not checked (no pack exists before it).
+  pack_census_check "$([ "$IS_INSTALL" = true ] && echo install || echo upgrade)" \
+    "$from_version" "$to_version" "${to_version:-$TARGET (version unknown)}" "$WORKDIR/target" \
+    "$0 upgrade <values.yaml> $TARGET [your usual options] (the same command as this run)"
   # Re-check just before the first pinot pod restarts onto the target.
-  [ "$SEGMENT_LAYOUT_CHECKED" = false ] || PRE_PINOT_RESTART_HOOK=segment_layout_restart_hook
+  [ "$SEGMENT_LAYOUT_CHECKED" = false ] && [ "$PACK_CENSUS_CHECKED" = false ] \
+    || PRE_PINOT_RESTART_HOOK=pinot_restart_recheck_hook
   replace_pull_secret
   pre_upgrade_rollup_flush "$from_version" "$(target_version)"
   delete_stale_jobs
@@ -3625,28 +4024,34 @@ EOF
     warn "$nstale stale pod(s) across $total StatefulSets. Restarting the pinot pods may move them to a pinot that cannot read the $SEGMENT_LAYOUT_VERSION segment layout: read the warnings above first ('$0 restart' of pinot pods checks ZooKeeper for the layout before it deletes any)"
     return 1
   fi
+  if [ "$nstale" -gt 0 ] && [ "$COMMAND" = status ] && pinot_restart_may_downgrade "$PACK_VERSION"; then
+    pinot_running_advice
+    warn "$nstale stale pod(s) across $total StatefulSets. Restarting the pinot pods may move them to a pinot that cannot load pack segments: read the warnings above first ('$0 restart' of pinot pods reads the pack census before it deletes any)"
+    return 1
+  fi
   [ "$nstale" -eq 0 ] || { warn "$nstale stale pod(s) across $total StatefulSets -- run '$0 restart \"<sts-or-class-glob>\" -n $NAMESPACE' (e.g. restart \"pinot-*\") to converge"; return 1; }
   [ "$bad" -eq 0 ] || { warn "$bad component(s) not fully ready / failed jobs"; return 1; }
   info "all $total managed StatefulSets are up to date and fully ready"
 }
 
 # For 'restart' and 'status': whether restarting the pinot pods may move
-# them onto a pinot that cannot read the 4.4.1 layout. Not when every pinot
+# them onto a pinot that cannot read the 4.4.1 layout (or, with
+# <min-version> PACK_VERSION, pack segments). Not when every pinot
 # pod runs its StatefulSet's image (a restart changes no image), nor when
-# the release's revision now is a >= SEGMENT_LAYOUT_VERSION chart whose
+# the release's revision now is a >= <min-version> chart whose
 # values set no pinot image and whose pinot images are exactly the live
 # StatefulSets' (no drift). Anything it cannot read or tell counts as may.
 # Sets RESTART_REV (the release's revision now). Uses pinot_running_state.
 RESTART_REV=""
-pinot_restart_may_downgrade() {
-  local v ov
+pinot_restart_may_downgrade() { # [min-version, default SEGMENT_LAYOUT_VERSION]
+  local v ov min="${1:-$SEGMENT_LAYOUT_VERSION}"
   pinot_running_state
   [ "$RUN_READ" = true ] || return 0
   [ "$RUN_SPEC" = false ] || return 1
   RESTART_REV="$(helm history "$RELEASE" -n "$NAMESPACE" -o json 2>/dev/null | jq -r '.[-1].revision // empty' 2>/dev/null)" || return 0
   [ -n "$RESTART_REV" ] || return 0
   v="$(revision_version "$RESTART_REV")" || return 0
-  if ! version_known "$v" || version_lt "$v" "$SEGMENT_LAYOUT_VERSION"; then return 0; fi
+  if ! version_known "$v" || version_lt "$v" "$min"; then return 0; fi
   ov="$(revision_pinot_image_values "$RESTART_REV")" || return 0
   [ -z "$ov" ] || return 0
   # The revision's own image is what a restart brings only while the live
@@ -3680,12 +4085,23 @@ cmd_restart() {
   # Pinot pods that do not run their StatefulSet's image (a stopped rollback
   # or upgrade: helm moved the spec, the pods kept theirs) come back on the
   # spec's image: the same segment layout check as a rollback first.
-  if awk '$2 ~ /^pinot-/ { f = 1 } END { exit !f }' "$WORKDIR/sel.list" && pinot_restart_may_downgrade; then
-    local rv=""
-    if [ -n "$RESTART_REV" ] && revision_pinot_images "$RESTART_REV"; then rv="$(revision_version "$RESTART_REV")" || rv=""; fi
-    segment_layout_check restart "$(installed_version 2>/dev/null || true)" "$rv" \
-      "the StatefulSets' pinot image (revision ${RESTART_REV:-unknown}, chart ${rv:-of unknown version})" \
-      "${RESTART_REV:+$WORKDIR/rev-$RESTART_REV}" "$0 restart \"$pattern\" [your usual options]" "$RESTART_REV"
+  # The same for pack segments, against PACK_VERSION.
+  if awk '$2 ~ /^pinot-/ { f = 1 } END { exit !f }' "$WORKDIR/sel.list"; then
+    local rv="" min
+    for min in "$SEGMENT_LAYOUT_VERSION" "$PACK_VERSION"; do
+      pinot_restart_may_downgrade "$min" || continue
+      rv=""
+      if [ -n "$RESTART_REV" ] && revision_pinot_images "$RESTART_REV"; then rv="$(revision_version "$RESTART_REV")" || rv=""; fi
+      if [ "$min" = "$SEGMENT_LAYOUT_VERSION" ]; then
+        segment_layout_check restart "$(installed_version 2>/dev/null || true)" "$rv" \
+          "the StatefulSets' pinot image (revision ${RESTART_REV:-unknown}, chart ${rv:-of unknown version})" \
+          "${RESTART_REV:+$WORKDIR/rev-$RESTART_REV}" "$0 restart \"$pattern\" [your usual options]" "$RESTART_REV"
+      else
+        pack_census_check restart "$(installed_version 2>/dev/null || true)" "$rv" \
+          "the StatefulSets' pinot image (revision ${RESTART_REV:-unknown}, chart ${rv:-of unknown version})" \
+          "${RESTART_REV:+$WORKDIR/rev-$RESTART_REV}" "$0 restart \"$pattern\" [your usual options]" "$RESTART_REV"
+      fi
+    done
   fi
   # 'restart' implies the user wants a restart even if revisions are current.
   FORCE_GLOBS="$FORCE_GLOBS $pattern"
@@ -3729,6 +4145,11 @@ cmd_rollback() {
   current_version="$(installed_version)" || exit 1
   target_version="$(revision_version "$target_rev")" || die "cannot read helm history for revision $target_rev"
   segment_layout_check rollback "$current_version" "$target_version" \
+    "revision $target_rev (chart ${target_version:-of unknown version})" "$WORKDIR/target" \
+    "$0 rollback $target_rev [your usual options]" "$target_rev"
+  # And while pinot holds pack segments (segment format v4) that a target
+  # below PACK_VERSION cannot load (see pack_census_check).
+  pack_census_check rollback "$current_version" "$target_version" \
     "revision $target_rev (chart ${target_version:-of unknown version})" "$WORKDIR/target" \
     "$0 rollback $target_rev [your usual options]" "$target_rev"
   # Classify per managed StatefulSet, not by a manifest-wide grep: a mixed
@@ -3790,9 +4211,11 @@ cmd_rollback() {
   fi
   log "Restarting components onto rolled-back revision"
   plan_restarts
-  # Re-check the segment layout just before the first pinot pod restarts
-  # onto the target (the controllers ran the current image until then).
-  [ "$SEGMENT_LAYOUT_CHECKED" = false ] || PRE_PINOT_RESTART_HOOK=segment_layout_restart_hook
+  # Re-check the segment layout and the pack census just before the first
+  # pinot pod restarts onto the target (the controllers ran the current
+  # image until then).
+  [ "$SEGMENT_LAYOUT_CHECKED" = false ] && [ "$PACK_CENSUS_CHECKED" = false ] \
+    || PRE_PINOT_RESTART_HOOK=pinot_restart_recheck_hook
   # shellcheck disable=SC2086
   run_restart_classes $PRE_SETUP_CLASSES
   wait_for_scale_up
