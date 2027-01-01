@@ -113,7 +113,8 @@
 # way back is a reverse repack (RepackTask, direction=tar) on the current
 # release, whose steps a refusal prints. A controller that predates the
 # census (HTTP 404) cannot count packs: it passes unless the cluster config
-# says packs were written (pinot.segmentFormat.v4.used). It checks again
+# says packs were written (pinot.segmentFormat.v4.used; the refusal's steps
+# clear it on the current release once no pack is left). It checks again
 # just before the first pinot pod is deleted, and fails closed like the
 # layout check. --skip-pack-census-check skips it. An upgrade to the pack
 # release or later, on its own pinot image, is not checked: no pack exists
@@ -226,11 +227,10 @@
 #                         the pack release (PACK_VERSION in this script; a
 #                         lower or unknown chart version, or another pinot
 #                         image), before helm or before the pinot restarts.
-#                         Unsafe: an older pinot cannot load a pack. For a
-#                         cluster whose packs were all turned back into
-#                         tars by a reverse repack (the cluster config
-#                         still says packs were written), or a target whose
-#                         pinot image you know reads packs
+#                         Unsafe: an older pinot cannot load a pack. Only
+#                         for a target whose pinot image you know reads
+#                         packs; after a reverse repack, clear the packs
+#                         record instead (the steps a refusal prints)
 #   --dry-run             (upgrade) check the secret, print the secret step, and
 #                         diff against the live release; no changes made.
 #                         The diff renders with global.disableLookupValidations=true,
@@ -3035,7 +3035,9 @@ segment_layout_run() { # <first|before-restart>
 # /cluster/segmentFormat/enableWrites, refused while any controller, server
 # or minion is older) and a table's segmentFormat says packs. Before the
 # first pack, pinot sets the cluster config key pinot.segmentFormat.v4.used
-# (never cleared); the controller's census (GET
+# (and again after each pack's ZK write); POST
+# /cluster/segmentFormat/clearPackUsed removes it, refused (409) while
+# writes are on or any table has packs or cannot be counted. The census (GET
 # /cluster/segmentFormat/census) counts every table's tars and packs from
 # their ZK metadata once that key is set. The way back is a reverse repack
 # (pack to tar, lossless) on the pack release first.
@@ -3048,14 +3050,15 @@ segment_layout_run() { # <first|before-restart>
 #     pinot pod already runs the target (pinot_target_reason on_target);
 #   - GET /cluster/segmentFormat/census: any table with packs, or with
 #     segments of a format this pinot does not know, blocks; a census that
-#     could not count a table ("complete": false) is a failed read.
+#     could not count a table ("complete": false) is a failed read. With no
+#     pack left, a used key still set blocks too, until the refusal's
+#     clearPackUsed step: the older pinot would go by it alone.
 #   - A controller that predates the census (404 on /cluster/segmentFormat)
 #     can count nothing: then the used key decides (GET /cluster/configs).
 #     Not set: no pack was ever written, pass. Set: packs may be there that
-#     this pinot cannot read; refused, and the way out is forward (a pack
-#     release counts them). The key stays set after a reverse repack, so a
-#     cluster rolled back that way is refused here until
-#     --skip-pack-census-check.
+#     this pinot cannot read, or the key was not cleared before the
+#     rollback; refused, and the way out is forward (a pack release counts
+#     them, and its refusal's steps clear the key).
 # When every pinot pod already runs the target's image and its controller
 # has the census, that pinot reads packs: pass. The re-check before the
 # first pinot pod deletion always runs after a clean first check.
@@ -3093,7 +3096,9 @@ pinot_api_http() { # <controller-pod> <GET|POST> <path> <max-seconds> <body-file
 # Reads one pinot cluster through <controller-pod> and appends to
 # <found-file> "<pod> PACKS <table> <packs> <unknown>" for every table with
 # packs or segments of an unknown format, "<pod> WRITES - - -" when pack
-# writes are enabled (not on_target), and "<pod> USED - - -" when the
+# writes are enabled (not on_target), "<pod> UNCLEARED - - -" when the
+# census answers and the used key is still set (cleared by the runbook's
+# clearPackUsed once no pack is left), and "<pod> USED - - -" when the
 # controller predates the census while the used key is set. Fails, with the
 # reason on stderr, unless every read answered as expected. Called as
 # 'pack_census_scan ... || rc=$?' (set -e off there), so every step that
@@ -3171,6 +3176,9 @@ pack_census_scan() ( # <controller-pod> <found-file>
       echo "/cluster/segmentFormat/census says hasNonTar but lists no table with packs" >&2; exit 1
     fi
     cat "$dir/packs.list" >> "$found" || { echo "cannot write $found" >&2; exit 1; }
+    # No pack left but the record still set: the older pinot goes by the
+    # record alone and would refuse every later check, so clear it first.
+    if jq -e '.used' "$dir/census.json" >/dev/null; then put "$pod UNCLEARED - - -" || exit 1; fi
     info "$pod: $(jq -r '.tables | length' "$dir/census.json") table(s) counted$(jq -r 'if .used then "" else " (none read: no pack was ever written)" end' "$dir/census.json"); $(wc -l < "$dir/packs.list" | tr -d ' ') with packs; pack writes $([ "$writes" = true ] && echo enabled || echo disabled)"
   ) 2>"$dir/census.err" || rc=$?
   [ "$rc" -ne 0 ] || exit 0
@@ -3272,22 +3280,26 @@ pack_census_runbook() { # <found-file>
       rb "       $pod $raw $type: $n$([ "$u" = 0 ] || echo ", $u unknown")"
     done <<< "$tables"
   else
-    rb "   Tables: none found with packs."
+    rb "   Tables: none found with packs (with pack writes off, only step 5 is left)."
   fi
   rb ""
   rb "4. Check: every table's packs and unknown are 0, and hasNonTar is false:"
   rb "       curl -s 'http://localhost:9000/cluster/segmentFormat/census'"
   rb ""
+  rb "5. Clear pinot's record that packs were written ($PACK_USED_KEY), on every pinot"
+  rb "   cluster listed: the older pinot cannot count packs, so it goes by that record alone:"
+  rb "       curl -s -X POST 'http://localhost:9000/cluster/segmentFormat/clearPackUsed'"
+  rb "   It answers 409 while pack writes are on (step 1), a table cannot be counted, or any table still"
+  rb "   has packs or segments of an unknown format (steps 2-4): finish those and call it again."
+  rb ""
   if [ "$PACK_CENSUS_OP" = rollback ]; then
-    rb "5. Roll back again (it reads the census first and stops, changing nothing, while a pack is left):"
+    rb "6. Roll back again (it reads the census first and stops, changing nothing, while a pack is left):"
   else
-    rb "5. Re-run this command (it reads the census first and stops, changing nothing, while a pack is left):"
+    rb "6. Re-run this command (it reads the census first and stops, changing nothing, while a pack is left):"
   fi
   rb "       $PACK_CENSUS_RERUN"
-  rb "   Keep pack writes off until then. After it, pinot's record that packs were written"
-  rb "   ($PACK_USED_KEY) stays set, and the older pinot cannot count packs:"
-  rb "   a later run that checks for them refuses until --skip-pack-census-check (safe once step 4"
-  rb "   showed none)."
+  rb "   Keep pack writes off until then: a pack written after step 5 sets the record again, and this"
+  rb "   check then refuses again."
   rb ""
   rb "More detail: docs/objectstore-pack-v4-design.md, 'Old tar and new pack segments together', in the"
   rb "pinot repo (ask Kloudfuse)."
@@ -3300,14 +3312,15 @@ pack_census_forward() {
   printf '\n' >&2
   rb "PINOT RUNS AN IMAGE BELOW $PACK_VERSION, AND THE CLUSTER SAYS PACK SEGMENTS WERE WRITTEN"
   rb "($PACK_USED_KEY)."
-  rb "That pinot cannot load packs, nor count them. Go forward first:"
+  rb "That pinot cannot load packs, nor count them. A reverse repack on $PACK_VERSION or later clears"
+  rb "that record last, so either packs may be left, or it was not cleared before the rollback."
+  rb "Go forward first:"
   rb "1. Upgrade to $PACK_VERSION or later, on its own pinot image ('helm history $RELEASE -n $NAMESPACE' lists"
   rb "   the charts):"
   rb "       $0 upgrade <values.yaml> <a $PACK_VERSION+ version> [your usual options]"
   rb "2. Once every pinot pod runs it, re-run: $PACK_CENSUS_RERUN"
-  rb "   It reads the census, and while packs are left its refusal lists the tables and the reverse repack."
-  rb "If every pack was already turned back into a tar (a $PACK_VERSION+ census showed none before the"
-  rb "rollback), the key is only left over: pinot never clears it. Then --skip-pack-census-check is safe."
+  rb "   It reads the census, and its refusal lists the tables with packs and the steps that turn them"
+  rb "   back into tars and clear the record (with no pack left, only that last step remains)."
 }
 
 # Reads every pinot cluster of the release (pack_census_scan), retrying a
@@ -3359,11 +3372,13 @@ pack_census_run() { # <first|before-restart>
   [ -z "$n" ] || warn "  pack writes enabled on: $n (a commit can write a pack before the old controllers are up)"
   n="$(awk '$2 == "USED" { print $1 }' "$found" | paste -sd ';' - | sed 's/;/, /g')"
   [ -z "$n" ] || warn "  packs were written, and this pinot cannot count them, on: $n"
+  n="$(awk '$2 == "UNCLEARED" { print $1 }' "$found" | paste -sd ';' - | sed 's/;/, /g')"
+  [ -z "$n" ] || warn "  the record that packs were written ($PACK_USED_KEY) is still set on: $n (an older pinot cannot count packs and goes by it: clear it first, step 5 below)"
   pinot_running_state
   # A cluster whose controller cannot count packs needs a pack release
   # first; one with packs or writes enabled, the reverse repack.
   ! awk '$2 == "USED" { f = 1 } END { exit !f }' "$found" || pack_census_forward
-  if awk '$2 == "PACKS" || $2 == "WRITES" { f = 1 } END { exit !f }' "$found"; then
+  if awk '$2 == "PACKS" || $2 == "WRITES" || $2 == "UNCLEARED" { f = 1 } END { exit !f }' "$found"; then
     pack_census_runbook "$found"
     [ "$PACK_CENSUS_BY_IMAGE" = false ] || [ "$stage" != first ] \
       || warn "this was checked only because the target's values pin a pinot image: if you know that image reads pack segments (a pinot of kfuse $PACK_VERSION or later), --skip-pack-census-check is safe"
